@@ -11,7 +11,7 @@ use crate::ffmpeg::{
 use crate::memory;
 use crate::proc::{self, output_supervised};
 use crate::types::{
-    AppMsg, LoudnormStats, NormResult, OutputFormat, ProcessingOptions, SilencePad,
+    AppMsg, LoudnormStats, NormResult, OggMode, OutputFormat, ProcessingOptions, SilencePad,
     SilenceThreshold,
 };
 use crate::vad;
@@ -455,19 +455,117 @@ fn norm_result(decision: &NormDecision) -> NormResult {
 // ---------------------------------------------------------------------------
 
 /// Adds codec and bitrate arguments to the FFmpeg command based on the output format.
-fn add_format_args(cmd: &mut std::process::Command, format: OutputFormat, bitrate_kbps: u32) {
+fn add_format_args(cmd: &mut std::process::Command, opts: &ProcessingOptions) {
+    let format = opts.output_format;
     cmd.args(["-c:a", format.ffmpeg_codec()]);
     if format == OutputFormat::Opus {
-        add_opus_args(cmd, bitrate_kbps);
-    } else if format.needs_bitrate() {
-        if format == OutputFormat::Ogg && bitrate_kbps <= 36 {
-            cmd.args(["-q:a", "-1"]);
-        } else if format == OutputFormat::Ogg && bitrate_kbps <= 48 {
-            cmd.args(["-q:a", "0"]);
-        } else {
-            cmd.args(["-b:a", &format!("{}k", bitrate_kbps)]);
+        add_opus_args(cmd, opts.bitrate_kbps);
+    } else if format == OutputFormat::Ogg {
+        match opts.ogg_mode {
+            OggMode::Variable => add_vorbis_vbr_args(cmd, opts.ogg_quality),
+            OggMode::Constant => add_vorbis_cbr_args(cmd, opts.bitrate_kbps),
         }
+    } else if format.needs_bitrate() {
+        cmd.args(["-b:a", &format!("{}k", opts.bitrate_kbps)]);
     }
+}
+
+/// Vorbis VBR at a quality level: no rate management at all, so pauses cost
+/// next to nothing and the speech gets what it needs. The size is not known
+/// in advance; the batch log reports what came out (see [`ogg_bitrate_kbps`]).
+///
+/// Only levels from 0 up: FFmpeg treats a negative `-q:a` as unset, and
+/// libvorbis then falls back to its default quality 3.
+fn add_vorbis_vbr_args(cmd: &mut std::process::Command, quality: u8) {
+    cmd.args(["-q:a", &quality.to_string()]);
+}
+
+/// Vorbis with hard rate management: average, minimum and maximum all at the
+/// selected bitrate, so the file comes out at what the UI says (the way MP3's
+/// CBR does). A bare `-b:a` would be libvorbis's average-only mode, which on
+/// speech with pauses undershoots by about a quarter (36k gave ~27 kbps).
+fn add_vorbis_cbr_args(cmd: &mut std::process::Command, bitrate_kbps: u32) {
+    let rate = format!("{}k", bitrate_kbps);
+    cmd.args(["-b:a", &rate, "-minrate", &rate, "-maxrate", &rate]);
+}
+
+/// Average audio bitrate of an Ogg Vorbis file in kbps: the bytes of its audio
+/// pages over its length.
+///
+/// The header pages are left out. Vorbis carries its codebooks in a setup
+/// header of a few KB in every file, which on a 1.5 s line alone would add
+/// ~19 kbps and make short lines look far more expensive than long ones --
+/// and the Constant labels state the audio rate, so this is the comparable
+/// number.
+///
+/// The length comes from the file itself -- the granule position of the last
+/// page over the sample rate in the identification header -- so it costs no
+/// FFmpeg process, and it is the length of the *output*, which a silence trim
+/// makes shorter than the source. `None` when the file is not Ogg Vorbis or
+/// has no audio.
+pub fn ogg_bitrate_kbps(path: &Path) -> Option<f64> {
+    let bytes = std::fs::read(path).ok()?;
+    let (audio_bytes, secs) = ogg_vorbis_audio(&bytes)?;
+    (secs > 0.0).then(|| audio_bytes as f64 * 8.0 / secs / 1000.0)
+}
+
+/// Bytes of the audio pages and the length in seconds of an Ogg Vorbis file.
+fn ogg_vorbis_audio(bytes: &[u8]) -> Option<(usize, f64)> {
+    const CAPTURE: &[u8] = b"OggS";
+    if !bytes.starts_with(CAPTURE) {
+        return None;
+    }
+    // First page: 27-byte header, then the segment table, then the
+    // identification packet: 0x01 "vorbis", version (u32), channels (u8),
+    // sample rate (u32 LE).
+    let segments = *bytes.get(26)? as usize;
+    let packet = 27 + segments;
+    if bytes.get(packet..packet + 7)? != b"\x01vorbis" {
+        return None;
+    }
+    let rate = u32::from_le_bytes(bytes.get(packet + 12..packet + 16)?.try_into().ok()?);
+    if rate == 0 {
+        return None;
+    }
+    // Walk the pages by their headers (rather than searching backwards for
+    // "OggS", which can also occur inside audio data) and keep the granule
+    // position of the last complete one. Every page before the first one with
+    // a positive granule holds the three header packets.
+    let mut pos = 0;
+    let mut granule = 0i64;
+    let mut header_bytes = 0;
+    while bytes.get(pos..pos + 4) == Some(CAPTURE) {
+        let segments = *bytes.get(pos + 26)? as usize;
+        let table = bytes.get(pos + 27..pos + 27 + segments)?;
+        let len = 27 + segments + table.iter().map(|&s| s as usize).sum::<usize>();
+        if pos + len > bytes.len() {
+            break;
+        }
+        let page_granule = i64::from_le_bytes(bytes.get(pos + 6..pos + 14)?.try_into().ok()?);
+        if granule <= 0 && page_granule <= 0 {
+            header_bytes += len;
+        }
+        // -1 marks a page on which no packet ends.
+        if page_granule >= 0 {
+            granule = page_granule;
+        }
+        pos += len;
+    }
+    (granule > 0).then(|| (pos - header_bytes, granule as f64 / rate as f64))
+}
+
+/// The log line for a Variable-mode OGG batch: the lowest and highest file
+/// bitrates, widened to whole kbps so the range brackets the real values.
+pub fn ogg_bitrate_range_line(min_kbps: f64, max_kbps: f64, files: usize) -> String {
+    let lo = min_kbps.floor() as u64;
+    let hi = max_kbps.ceil() as u64;
+    let range = if lo == hi {
+        format!("{lo} kbps")
+    } else {
+        format!("{lo}-{hi} kbps")
+    };
+    let noun = if files == 1 { "file" } else { "files" };
+    format!("OGG Variable bitrate: {range} ({files} {noun})")
 }
 
 /// Opus is encoded with `-application voip` up to this bitrate and `audio`
@@ -1018,7 +1116,7 @@ fn process_with_rust_dsp(
         NormResult::Skipped
     };
 
-    add_format_args(&mut cmd, opts.output_format, opts.bitrate_kbps);
+    add_format_args(&mut cmd, opts);
     run_encode(&mut cmd, output)?;
 
     Ok(norm_result)
@@ -1154,7 +1252,7 @@ pub fn process_single_file(
         NormResult::Skipped
     };
 
-    add_format_args(&mut cmd, opts.output_format, opts.bitrate_kbps);
+    add_format_args(&mut cmd, opts);
     run_encode(&mut cmd, &output)?;
 
     Ok(norm_result)
@@ -1264,9 +1362,33 @@ mod tests {
             .collect()
     }
 
+    /// Format args at a bitrate (OGG in Constant mode).
     fn format_args_of(format: OutputFormat, kbps: u32) -> Vec<String> {
         let mut cmd = Command::new("ffmpeg");
-        add_format_args(&mut cmd, format, kbps);
+        add_format_args(&mut cmd, &bitrate_opts(format, kbps));
+        args_of(&cmd)
+    }
+
+    fn bitrate_opts(format: OutputFormat, kbps: u32) -> ProcessingOptions {
+        ProcessingOptions {
+            output_format: format,
+            bitrate_kbps: kbps,
+            ogg_mode: OggMode::Constant,
+            ..Default::default()
+        }
+    }
+
+    fn ogg_vbr_args_of(quality: u8) -> Vec<String> {
+        let mut cmd = Command::new("ffmpeg");
+        add_format_args(
+            &mut cmd,
+            &ProcessingOptions {
+                output_format: OutputFormat::Ogg,
+                ogg_mode: OggMode::Variable,
+                ogg_quality: quality,
+                ..Default::default()
+            },
+        );
         args_of(&cmd)
     }
 
@@ -1307,30 +1429,78 @@ mod tests {
         // The last `-ar` wins in FFmpeg, so ours must come after the source rate.
         let mut cmd = Command::new("ffmpeg");
         cmd.args(["-ar", "44100"]);
-        add_format_args(&mut cmd, OutputFormat::Opus, 24);
+        add_format_args(&mut cmd, &bitrate_opts(OutputFormat::Opus, 24));
         let a = args_of(&cmd);
         let last_ar = a.iter().rposition(|x| x == "-ar").unwrap();
         assert_eq!(a[last_ar + 1], "48000", "{a:?}");
     }
 
     #[test]
-    fn mp3_and_ogg_format_args_are_unchanged() {
+    fn mp3_format_args_are_a_plain_bitrate() {
         assert_eq!(
             format_args_of(OutputFormat::Mp3, 64),
             ["-c:a", "libmp3lame", "-b:a", "64k"]
         );
+    }
+
+    #[test]
+    fn ogg_pins_average_min_and_max_rate_to_the_selected_bitrate() {
+        for &kbps in OutputFormat::Ogg.bitrate_options() {
+            let rate = format!("{kbps}k");
+            assert_eq!(
+                format_args_of(OutputFormat::Ogg, kbps),
+                [
+                    "-c:a",
+                    "libvorbis",
+                    "-b:a",
+                    &rate,
+                    "-minrate",
+                    &rate,
+                    "-maxrate",
+                    &rate
+                ],
+                "{kbps}"
+            );
+        }
+    }
+
+    #[test]
+    fn ogg_constant_never_uses_a_quality_scale() {
+        for &kbps in OutputFormat::Ogg.bitrate_options() {
+            let a = format_args_of(OutputFormat::Ogg, kbps);
+            assert!(!a.iter().any(|x| x == "-q:a"), "{kbps}: {a:?}");
+        }
+    }
+
+    #[test]
+    fn ogg_variable_is_a_bare_non_negative_quality() {
+        // A negative `-q:a` is ignored by FFmpeg, so libvorbis falls back to
+        // quality 3 -- the bug that once made the "36 kbps" file the larger one.
+        for &q in OggMode::quality_options() {
+            assert_eq!(
+                ogg_vbr_args_of(q),
+                ["-c:a", "libvorbis", "-q:a", &q.to_string()],
+                "q{q}"
+            );
+        }
+    }
+
+    #[test]
+    fn ogg_bitrate_range_brackets_the_measured_values() {
         assert_eq!(
-            format_args_of(OutputFormat::Ogg, 36),
-            ["-c:a", "libvorbis", "-q:a", "-1"]
+            ogg_bitrate_range_line(48.2, 48.9, 12),
+            "OGG Variable bitrate: 48-49 kbps (12 files)"
         );
         assert_eq!(
-            format_args_of(OutputFormat::Ogg, 48),
-            ["-c:a", "libvorbis", "-q:a", "0"]
+            ogg_bitrate_range_line(41.0, 41.0, 1),
+            "OGG Variable bitrate: 41 kbps (1 file)"
         );
-        assert_eq!(
-            format_args_of(OutputFormat::Ogg, 128),
-            ["-c:a", "libvorbis", "-b:a", "128k"]
-        );
+    }
+
+    #[test]
+    fn ogg_duration_rejects_what_is_not_ogg_vorbis() {
+        assert_eq!(ogg_vorbis_audio(b""), None);
+        assert_eq!(ogg_vorbis_audio(b"RIFF....WAVEfmt "), None);
     }
 
     #[test]

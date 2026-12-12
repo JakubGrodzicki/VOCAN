@@ -766,6 +766,203 @@ fn audio_stream_line(path: &Path) -> String {
         .to_owned()
 }
 
+/// Every OGG Constant option must encode, land near the bitrate its label states, and
+/// give a larger file than the option below it. A mono 48 kHz source with
+/// pauses, like a dubbing take: the pauses are what made libvorbis's
+/// average-only mode undershoot, and `-q:a -1` once made the 36 kbps option
+/// bigger than 48 kbps.
+#[test]
+#[ignore]
+fn ogg_files_match_the_selected_bitrate_and_grow_with_it() {
+    use common::{noise_at_dbfs, write_f32_wav};
+
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    if !ffmpeg_has_encoder("libvorbis") {
+        eprintln!("SKIP: ffmpeg has no 'libvorbis' encoder in this environment");
+        return;
+    }
+
+    const SR: u32 = 48_000;
+    const SECS: f64 = 20.0;
+    let mut samples = Vec::new();
+    for i in 0..10u32 {
+        samples.extend(noise_at_dbfs((SR as f32 * 1.4) as usize, -20.0, i + 1));
+        samples.extend(std::iter::repeat_n(0.0, (SR as f32 * 0.6) as usize));
+    }
+
+    let mut last_size = 0;
+    for &kbps in OutputFormat::Ogg.bitrate_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let input_base = dir.path().join("in");
+        let output_base = dir.path().join("out");
+        std::fs::create_dir_all(&input_base).unwrap();
+        let input_path = input_base.join("take.wav");
+        write_f32_wav(&input_path, &samples, SR);
+
+        let mut opts = base_opts();
+        opts.output_format = OutputFormat::Ogg;
+        opts.ogg_mode = vocan::types::OggMode::Constant;
+        opts.bitrate_kbps = kbps;
+
+        process_single_file(
+            &input_path,
+            &input_base,
+            &output_base,
+            &opts,
+            &ffmpeg_path(),
+        )
+        .unwrap_or_else(|e| panic!("{kbps} kbps: processing failed: {e}"));
+
+        let size = std::fs::metadata(output_base.join("take.ogg"))
+            .unwrap()
+            .len();
+        let actual = size as f64 * 8.0 / SECS / 1000.0;
+        assert!(
+            (actual - kbps as f64).abs() <= kbps as f64 * 0.15,
+            "{kbps} kbps option gave {actual:.1} kbps"
+        );
+        assert!(
+            size > last_size,
+            "{kbps} kbps: {size} B is not above the option below it ({last_size} B)"
+        );
+        last_size = size;
+    }
+}
+
+/// Every OGG Variable quality must encode and give a larger file than the one
+/// below it, and the bitrate the batch log reports must be the file's size over
+/// the *output's* length -- with the trim on, that is shorter than the source.
+#[test]
+#[ignore]
+fn ogg_variable_grows_with_quality_and_reports_the_output_bitrate() {
+    use common::{noise_at_dbfs, write_f32_wav};
+    use vocan::ffmpeg::get_duration;
+    use vocan::processing::ogg_bitrate_kbps;
+    use vocan::types::OggMode;
+
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    if !ffmpeg_has_encoder("libvorbis") {
+        eprintln!("SKIP: ffmpeg has no 'libvorbis' encoder in this environment");
+        return;
+    }
+
+    const SR: u32 = 48_000;
+    let mut samples = vec![0.0; SR as usize * 2];
+    for i in 0..6u32 {
+        samples.extend(noise_at_dbfs((SR as f32 * 1.4) as usize, -20.0, i + 1));
+        samples.extend(std::iter::repeat_n(0.0, (SR as f32 * 0.6) as usize));
+    }
+    samples.extend(std::iter::repeat_n(0.0, SR as usize * 2));
+
+    let mut last_size = 0;
+    for &q in OggMode::quality_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let input_base = dir.path().join("in");
+        let output_base = dir.path().join("out");
+        std::fs::create_dir_all(&input_base).unwrap();
+        let input_path = input_base.join("take.wav");
+        write_f32_wav(&input_path, &samples, SR);
+
+        let mut opts = base_opts();
+        opts.output_format = OutputFormat::Ogg;
+        opts.ogg_mode = OggMode::Variable;
+        opts.ogg_quality = q;
+        opts.trim_silence = true;
+
+        process_single_file(
+            &input_path,
+            &input_base,
+            &output_base,
+            &opts,
+            &ffmpeg_path(),
+        )
+        .unwrap_or_else(|e| panic!("q{q}: processing failed: {e}"));
+
+        let out = output_base.join("take.ogg");
+        let size = std::fs::metadata(&out).unwrap().len();
+        assert!(
+            size > last_size,
+            "q{q}: {size} B is not above the quality below it ({last_size} B)"
+        );
+        last_size = size;
+
+        let secs = get_duration(&out, &ffmpeg_path()).expect("output duration") as f64;
+        let source_secs = samples.len() as f64 / SR as f64;
+        assert!(
+            secs < source_secs - 1.0,
+            "q{q}: the trim did not shorten the file"
+        );
+        // The reported rate leaves out the header pages (a few KB of codebooks
+        // in every file), and nothing else.
+        let whole_file = size as f64 * 8.0 / secs / 1000.0;
+        let reported = ogg_bitrate_kbps(&out).expect("bitrate of an Ogg Vorbis file");
+        let header_bytes = (whole_file - reported) * 1000.0 * secs / 8.0;
+        assert!(
+            (1_000.0..=8_000.0).contains(&header_bytes),
+            "q{q}: reported {reported:.2} kbps against {whole_file:.2} for the whole file              ({header_bytes:.0} B of headers)"
+        );
+    }
+}
+
+/// A one-second line and a twenty-second one made of the same material must
+/// report about the same bitrate: the Vorbis setup header, a few KB in every
+/// file, would otherwise make every short line look far more expensive.
+#[test]
+#[ignore]
+fn ogg_variable_bitrate_does_not_depend_on_the_line_length() {
+    use common::{noise_at_dbfs, write_f32_wav};
+    use vocan::processing::ogg_bitrate_kbps;
+    use vocan::types::OggMode;
+
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    if !ffmpeg_has_encoder("libvorbis") {
+        eprintln!("SKIP: ffmpeg has no 'libvorbis' encoder in this environment");
+        return;
+    }
+
+    const SR: u32 = 48_000;
+    let cycle: Vec<f32> = noise_at_dbfs((SR as f32 * 0.7) as usize, -20.0, 7)
+        .into_iter()
+        .chain(std::iter::repeat_n(0.0, (SR as f32 * 0.3) as usize))
+        .collect();
+
+    let kbps_of = |cycles: usize| {
+        let dir = tempfile::tempdir().unwrap();
+        let input_base = dir.path().join("in");
+        let output_base = dir.path().join("out");
+        std::fs::create_dir_all(&input_base).unwrap();
+        let input_path = input_base.join("line.wav");
+        write_f32_wav(&input_path, &cycle.repeat(cycles), SR);
+
+        let mut opts = base_opts();
+        opts.output_format = OutputFormat::Ogg;
+        opts.ogg_mode = OggMode::Variable;
+        opts.ogg_quality = 4;
+        process_single_file(
+            &input_path,
+            &input_base,
+            &output_base,
+            &opts,
+            &ffmpeg_path(),
+        )
+        .unwrap_or_else(|e| panic!("{cycles} s: processing failed: {e}"));
+        ogg_bitrate_kbps(&output_base.join("line.ogg")).expect("bitrate")
+    };
+
+    let short = kbps_of(1);
+    let long = kbps_of(20);
+    assert!(
+        (short - long).abs() <= long * 0.15,
+        "a 1 s line reads {short:.1} kbps, a 20 s line {long:.1} kbps"
+    );
+}
+
 /// Opus accepts only 8/12/16/24/48 kHz and is always written as mono. A 44.1 kHz
 /// stereo source must come out as `opus, 48000 Hz, mono` -- without the forced
 /// rate FFmpeg refuses to open the encoder -- and the downmix, which sits in the

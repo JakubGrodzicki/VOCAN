@@ -6,20 +6,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{
     mpsc::{self, Receiver, Sender},
-    Arc,
+    Arc, Mutex,
 };
 use std::thread;
 use walkdir::WalkDir;
 
 use crate::audio_effects;
 use crate::ffmpeg::{is_audio_file, measure_lufs};
-use crate::processing::{output_path_for, process_single_file};
+use crate::processing::{
+    ogg_bitrate_kbps, ogg_bitrate_range_line, output_path_for, process_single_file,
+};
 use crate::theme;
 // Aliased: every UI function here already has a local binding called `ui`, and
 // `widgets::card(ui, ..)` reads better than the (legal, but confusing)
 // `ui::card(ui, ..)`.
 use crate::types::{
-    AppMsg, NormResult, OutputFormat, ProcessingOptions, ReductionProfile, SilencePad,
+    AppMsg, NormResult, OggMode, OutputFormat, ProcessingOptions, ReductionProfile, SilencePad,
     SilenceThreshold,
 };
 use crate::ui as widgets;
@@ -78,8 +80,12 @@ pub struct AudioBatchApp {
     dfn3_available: bool,
     /// Output format selector (ADPCM, PCM, FLAC, MP3, OGG, Opus).
     output_format: OutputFormat,
-    /// Bitrate for lossy formats (MP3, OGG, Opus).
+    /// Bitrate for lossy formats (MP3, OGG, Opus). Unused by OGG in Variable mode.
     bitrate_kbps: u32,
+    /// OGG Variable (quality) or Constant (bitrate).
+    ogg_mode: OggMode,
+    /// Vorbis quality level for OGG Variable.
+    ogg_quality: u8,
     is_processing: bool,
     is_analyzing: bool,
     average_lufs: Option<f32>,
@@ -340,6 +346,8 @@ impl AudioBatchApp {
             dfn3_available: audio_effects::dfn3_available(&ffmpeg_path),
             output_format: OutputFormat::default(),
             bitrate_kbps: 128,
+            ogg_mode: OggMode::Variable,
+            ogg_quality: OggMode::DEFAULT_QUALITY,
             is_processing: false,
             is_analyzing: false,
             average_lufs: None,
@@ -612,6 +620,11 @@ impl AudioBatchApp {
             ctx.request_repaint();
 
             let done = Arc::new(AtomicUsize::new(0));
+            // OGG Variable has no bitrate to promise in advance, so the log
+            // reports what came out: (lowest, highest, files measured).
+            let measure_ogg =
+                opts.output_format == OutputFormat::Ogg && opts.ogg_mode == OggMode::Variable;
+            let ogg_kbps: Mutex<Option<(f64, f64, usize)>> = Mutex::new(None);
 
             files.par_iter().for_each(|file| {
                 if cancel.load(Ordering::Relaxed) {
@@ -630,7 +643,7 @@ impl AudioBatchApp {
                         let _ = tx.send(AppMsg::Error(format!("Error {}: {}", file.display(), e)));
                     }
                     Ok(Ok(norm_result)) => {
-                        let msg = match norm_result {
+                        let mut msg = match norm_result {
                             NormResult::Standard => {
                                 format!("Processed (LUFS 2-pass): {}", file.display())
                             }
@@ -651,6 +664,24 @@ impl AudioBatchApp {
                                 )
                             }
                         };
+                        if measure_ogg {
+                            let kbps = output_path_for(
+                                file,
+                                &input_path,
+                                &output_path,
+                                opts.output_format,
+                            )
+                            .ok()
+                            .and_then(|out| ogg_bitrate_kbps(&out));
+                            if let Some(kbps) = kbps {
+                                msg.push_str(&format!(" ({kbps:.1} kbps)"));
+                                let mut range = ogg_kbps.lock().unwrap_or_else(|e| e.into_inner());
+                                *range = Some(match *range {
+                                    Some((lo, hi, n)) => (lo.min(kbps), hi.max(kbps), n + 1),
+                                    None => (kbps, kbps, 1),
+                                });
+                            }
+                        }
                         let _ = tx.send(AppMsg::Log(msg));
                     }
                     Err(_) => {
@@ -667,6 +698,10 @@ impl AudioBatchApp {
             });
 
             completion.disarm();
+            let range = *ogg_kbps.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((lo, hi, n)) = range {
+                let _ = tx.send(AppMsg::Log(ogg_bitrate_range_line(lo, hi, n)));
+            }
             if cancel.load(Ordering::Relaxed) {
                 let _ = tx.send(AppMsg::Log("Processing stopped by user.".into()));
                 let _ = tx.send(AppMsg::Stopped);
@@ -711,6 +746,8 @@ impl AudioBatchApp {
             trim_silence_vad: self.trim_silence_vad && self.vad_available,
             output_format: self.output_format,
             bitrate_kbps: self.bitrate_kbps,
+            ogg_mode: self.ogg_mode,
+            ogg_quality: self.ogg_quality,
             log: Some(self.sender.clone()),
         }
     }
@@ -1010,11 +1047,20 @@ impl AudioBatchApp {
     /// One row now stands for both the folders and the output format, so it
     /// leads with whatever would stop a run: missing folders first, the
     /// format only once there is nothing to warn about.
+    fn format_short(&self) -> String {
+        format_short(
+            self.output_format,
+            self.bitrate_kbps,
+            self.ogg_mode,
+            self.ogg_quality,
+        )
+    }
+
     fn summary_files(&self) -> (String, egui::Color32) {
         if self.input_dir.is_empty() || self.output_dir.is_empty() {
             return ("not set".to_owned(), theme::AMBER);
         }
-        let format = format_short(self.output_format, self.bitrate_kbps);
+        let format = self.format_short();
         if self.trim_silence {
             // The summary is clipped from the left when it outruns the gap
             // beside the label, so the trim goes last: "Files" is a short
@@ -1076,7 +1122,7 @@ impl AudioBatchApp {
     /// section is open, the settings that the button is about to act on are
     /// spelled out immediately above it.
     fn recipe(&self) -> String {
-        let mut parts = vec![format_short(self.output_format, self.bitrate_kbps)];
+        let mut parts = vec![self.format_short()];
 
         parts.push(if self.normalize_volume {
             format!("{:.1} LUFS", self.target_lufs)
@@ -1119,6 +1165,19 @@ impl AudioBatchApp {
     }
 }
 
+/// The "?" tooltip beside the OGG mode switch.
+const OGG_MODE_HELP: &str = "Variable (VBR)\n\
+    You pick a quality level and the encoder spends bits where the speech needs \
+    them: almost none on pauses, more on sibilants and plosives. Every file gets \
+    the same quality and its size follows the content. The best quality for the \
+    smallest file. After export, the log shows the bitrate range the files \
+    actually came out at.\n\n\
+    Constant (CBR)\n\
+    Every file at exactly the selected bitrate, so the size is known in advance. \
+    For a platform, game engine or memory budget that needs a fixed bitrate. At \
+    the same size it sounds worse than Variable: the pauses take as many bits as \
+    the speech.";
+
 /// A short label for the rail and the recipe line.
 ///
 /// [`OutputFormat::label`] is written for the dropdown, where there is room to
@@ -1151,14 +1210,17 @@ fn status_dot(
     });
 }
 
-fn format_short(format: OutputFormat, bitrate: u32) -> String {
+fn format_short(format: OutputFormat, bitrate: u32, ogg_mode: OggMode, ogg_quality: u8) -> String {
     match format {
         OutputFormat::AdpcmWav => "ADPCM".to_owned(),
         OutputFormat::Pcm16Wav => "PCM 16".to_owned(),
         OutputFormat::Pcm24Wav => "PCM 24".to_owned(),
         OutputFormat::Flac => "FLAC".to_owned(),
         OutputFormat::Mp3 => format!("MP3 {bitrate}k"),
-        OutputFormat::Ogg => format!("OGG {bitrate}k"),
+        OutputFormat::Ogg => match ogg_mode {
+            OggMode::Variable => format!("OGG VBR q{ogg_quality}"),
+            OggMode::Constant => format!("OGG {bitrate}k"),
+        },
         OutputFormat::Opus => format!("Opus {bitrate}k"),
     }
 }
@@ -1236,11 +1298,10 @@ impl AudioBatchApp {
         widgets::card(ui, |ui| {
             ui.label(RichText::new("Output format").color(theme::TXT));
             ui.add_space(11.0);
-            let w = label_col(
-                ui,
-                &["Format", "Bitrate"],
-                TextStyle::Body.resolve(ui.style()),
-            );
+            let font = TextStyle::Body.resolve(ui.style());
+            // "Mode" carries the "?" beside it, so its column needs the room.
+            let w = label_col(ui, &["Format", "Bitrate", "Quality"], font.clone())
+                .max(label_col(ui, &["Mode"], font) + widgets::HELP_ICON_W + 4.0);
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(
                     Vec2::new(w, 30.0),
@@ -1271,7 +1332,51 @@ impl AudioBatchApp {
                 self.bitrate_kbps = self.output_format.default_bitrate();
             }
 
-            if self.output_format.needs_bitrate() {
+            let ogg = self.output_format == OutputFormat::Ogg;
+            if ogg {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(w, 30.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(RichText::new("Mode").color(theme::TXT2));
+                            ui.add_space(2.0);
+                            widgets::help_icon(ui, OGG_MODE_HELP);
+                        },
+                    );
+                    let modes = OggMode::all();
+                    let labels: Vec<&str> = modes.iter().map(OggMode::label).collect();
+                    let selected = modes.iter().position(|&m| m == self.ogg_mode).unwrap_or(0);
+                    ui.allocate_ui(Vec2::new(ui.available_width() - 8.0, 34.0), |ui| {
+                        if let Some(i) = widgets::segmented(ui, selected, &labels) {
+                            self.ogg_mode = modes[i];
+                        }
+                    });
+                });
+            }
+
+            if ogg && self.ogg_mode == OggMode::Variable {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(w, 30.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(RichText::new("Quality").color(theme::TXT2));
+                        },
+                    );
+                    let combo_w = ui.available_width();
+                    egui::ComboBox::from_id_source("ogg_quality_combo")
+                        .width(combo_w - 8.0)
+                        .selected_text(format!("q{}", self.ogg_quality))
+                        .show_ui(ui, |ui| {
+                            for &q in OggMode::quality_options() {
+                                ui.selectable_value(&mut self.ogg_quality, q, format!("q{q}"));
+                            }
+                        });
+                });
+            } else if self.output_format.needs_bitrate() {
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(
@@ -1314,7 +1419,12 @@ impl AudioBatchApp {
             );
         }
 
-        if self.output_format.is_low_bitrate(self.bitrate_kbps) {
+        let low = if self.output_format == OutputFormat::Ogg && self.ogg_mode == OggMode::Variable {
+            OggMode::is_low_quality(self.ogg_quality)
+        } else {
+            self.output_format.is_low_bitrate(self.bitrate_kbps)
+        };
+        if low {
             ui.add_space(12.0);
             widgets::notice(
                 ui,
@@ -2460,6 +2570,8 @@ mod tests {
             trim_silence_vad,
             output_format,
             bitrate_kbps,
+            ogg_mode,
+            ogg_quality,
             log: _, // wired to the live UI channel, deliberately None by default
         } = test_app().processing_options();
 
@@ -2488,6 +2600,8 @@ mod tests {
         assert_eq!(trim_silence_vad, d.trim_silence_vad);
         assert_eq!(output_format, d.output_format);
         assert_eq!(bitrate_kbps, d.bitrate_kbps);
+        assert_eq!(ogg_mode, d.ogg_mode);
+        assert_eq!(ogg_quality, d.ogg_quality);
         assert!(ProcessingOptions::default().log.is_none());
     }
 

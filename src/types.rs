@@ -252,9 +252,14 @@ impl OutputFormat {
 
     /// Bitrates (kbps) offered in the UI for this format; empty for formats
     /// without a bitrate setting.
+    ///
+    /// MP3 starts at 32: 36 is not an MP3 bitrate, and LAME quietly wrote
+    /// 32 kbps files for it. OGG stops at 128: libvorbis refuses mono above
+    /// 240 kbps even at 44.1/48 kHz, so 256 and 320 never encoded at all.
     pub fn bitrate_options(&self) -> &'static [u32] {
         match self {
-            Self::Mp3 | Self::Ogg => &[36, 48, 64, 128, 256, 320],
+            Self::Mp3 => &[32, 48, 64, 128, 256, 320],
+            Self::Ogg => &[36, 48, 64, 128],
             Self::Opus => &[16, 20, 24, 32, 48, 64, 96, 128, 256],
             _ => &[],
         }
@@ -304,6 +309,46 @@ impl OutputFormat {
     }
 }
 
+/// How OGG Vorbis spends its bits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum OggMode {
+    /// VBR (`-q:a`): constant quality, the size follows the content. Pauses
+    /// cost almost nothing, so this is the best quality per byte for speech.
+    #[default]
+    Variable,
+    /// Hard rate management: every file at exactly the selected bitrate.
+    Constant,
+}
+
+impl OggMode {
+    /// Segmented-control order.
+    pub fn all() -> &'static [OggMode] {
+        &[Self::Variable, Self::Constant]
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Variable => "Variable",
+            Self::Constant => "Constant",
+        }
+    }
+
+    /// Vorbis quality levels offered in Variable mode. Never negative: FFmpeg
+    /// treats a negative `-q:a` as unset and libvorbis falls back to 3.
+    pub fn quality_options() -> &'static [u8] {
+        &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    }
+
+    /// Quality selected by default in Variable mode. A starting point, to be
+    /// tuned by ear on real dubbing.
+    pub const DEFAULT_QUALITY: u8 = 4;
+
+    /// `true` when `quality` is low enough that the result needs a listening check.
+    pub fn is_low_quality(quality: u8) -> bool {
+        quality <= 1
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Processing Options
 // ---------------------------------------------------------------------------
@@ -349,8 +394,13 @@ pub struct ProcessingOptions {
     /// `trim_silence` is off. See `crate::vad`.
     pub trim_silence_vad: bool,
     pub output_format: OutputFormat,
-    /// Bitrate in kbps for lossy formats (MP3, OGG, Opus). Ignored for lossless.
+    /// Bitrate in kbps for lossy formats (MP3, OGG, Opus). Ignored for lossless,
+    /// and for OGG in [`OggMode::Variable`].
     pub bitrate_kbps: u32,
+    /// Variable (quality) or Constant (bitrate) OGG. Ignored for other formats.
+    pub ogg_mode: OggMode,
+    /// Vorbis `-q:a` level for [`OggMode::Variable`]. Ignored otherwise.
+    pub ogg_quality: u8,
     /// Optional channel back to the UI log, for conditions the caller should
     /// see but that are not errors -- currently only the memory gate making a
     /// file wait, which without an explanation is indistinguishable from a hang.
@@ -388,6 +438,8 @@ impl Default for ProcessingOptions {
             trim_silence_vad: false,
             output_format: OutputFormat::Pcm24Wav,
             bitrate_kbps: 128,
+            ogg_mode: OggMode::Variable,
+            ogg_quality: OggMode::DEFAULT_QUALITY,
             log: None,
         }
     }
@@ -535,6 +587,14 @@ mod tests {
             assert!(opts.contains(&kbps), "{kbps}");
         }
         assert!(opts.windows(2).all(|w| w[0] < w[1]), "ascending: {opts:?}");
+    }
+
+    #[test]
+    fn ogg_options_stay_inside_what_libvorbis_accepts_for_mono() {
+        // Measured with hard rate management at 44.1 and 48 kHz: 32..=240.
+        for &kbps in OutputFormat::Ogg.bitrate_options() {
+            assert!((32..=240).contains(&kbps), "{kbps}");
+        }
     }
 
     #[test]

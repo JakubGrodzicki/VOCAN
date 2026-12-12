@@ -443,6 +443,34 @@ pub fn hint(ui: &mut Ui, text: &str) {
     ui.label(egui::RichText::new(text).size(11.0).color(theme::TXT3));
 }
 
+/// Width the [`help_icon`] takes in a layout.
+pub const HELP_ICON_W: f32 = 16.0;
+
+/// A small circled "?" that shows `text` while the pointer is over it and
+/// hides it again when the pointer leaves. No click, no state.
+pub fn help_icon(ui: &mut Ui, text: &str) -> Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(HELP_ICON_W), Sense::hover());
+    let color = if response.hovered() {
+        theme::AMBER
+    } else {
+        theme::TXT3
+    };
+    let c = rect.center();
+    ui.painter()
+        .circle_stroke(c, HELP_ICON_W / 2.0 - 1.0, Stroke::new(1.2, color));
+    ui.painter().text(
+        c,
+        Align2::CENTER_CENTER,
+        "?",
+        FontId::proportional(10.5),
+        color,
+    );
+    response.on_hover_ui(|ui| {
+        ui.set_max_width(320.0);
+        ui.label(text);
+    })
+}
+
 /// A full-width horizontal divider inside a card.
 pub fn divider(ui: &mut Ui) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());

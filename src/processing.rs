@@ -5,8 +5,8 @@ use std::process::{Command, Stdio};
 
 use crate::audio_effects;
 use crate::ffmpeg::{
-    ffmpeg_cmd, get_file_stats, get_file_stats_padded, loudnorm_pass2_filter, measure_peak_dbfs,
-    probe_input,
+    extract_normalization_type, ffmpeg_cmd, get_file_stats, get_file_stats_padded,
+    loudnorm_pass2_filter, measure_peak_dbfs, probe_input,
 };
 use crate::memory;
 use crate::proc::{self, output_supervised};
@@ -40,7 +40,11 @@ fn post_deesser_filters() -> String {
     let hpf = "highpass=f=40:poles=2:width_type=q:width=1.0,highpass=f=40:poles=1";
     let eq_310 = "equalizer=f=310:width_type=q:width=0.339:g=-2.5";
     let eq_2970 = "equalizer=f=2970:width_type=q:width=0.271:g=1.7";
-    let comp = "acompressor=threshold=0.251:ratio=4:attack=5:release=80:makeup=4";
+    // `makeup` is a linear factor (1..64), not dB: 1.585 = 10^(4/20) = +4 dB.
+    // `makeup=4` would be +12 dB, which clips anything near full scale when no
+    // normalization follows. Threshold 0.251 = -12 dBFS, so a 0 dBFS peak
+    // leaves at -12 + 12/4 + 4 = -5 dBFS.
+    let comp = "acompressor=threshold=0.251:ratio=4:attack=5:release=80:makeup=1.585";
 
     format!("{},{},{},{},{}", mono, hpf, eq_310, eq_2970, comp)
 }
@@ -241,6 +245,7 @@ fn join_filters(chain: Option<String>, tail: Option<String>) -> Option<String> {
 #[derive(Debug, PartialEq)]
 pub(crate) enum NormDecision {
     /// Standard 2-pass EBU R128 stats (duration >= 3.0s, first pass succeeded).
+    /// Pass 2 is usually `loudnorm`'s dynamic mode; see [`loudnorm_pass2_filter`].
     Standard(LoudnormStats),
     /// 2-pass EBU R128 stats measured on a silence-padded copy of the input.
     Padded(LoudnormStats),
@@ -399,11 +404,13 @@ fn apply_norm_decision(
 /// Every branch explicitly sets `-ar source_sr`, even when the caller's own
 /// pipeline never resampled the signal (in which case this is a no-op, since
 /// FFmpeg would already output at `source_sr`). This matters for the Rust-DSP
-/// (Automixer) pipeline, which always works at a fixed 48kHz internally: the
-/// Peak/Skipped fallbacks used to omit `-ar` entirely, silently leaving the
-/// exported file at 48kHz instead of the original sample rate whenever
-/// loudness normalization was off or fell back past the Standard/Padded
-/// EBU R128 passes.
+/// (Automixer) pipeline, which runs at 48 kHz whenever nnnoiseless or
+/// DeepFilterNet3 is on (and at the source rate otherwise): the Peak/Skipped
+/// fallbacks used to omit `-ar` entirely, silently leaving the exported file at
+/// 48 kHz instead of the original sample rate whenever loudness normalization
+/// fell back past the Standard/Padded EBU R128 passes. `loudnorm` itself
+/// resamples to 192 kHz internally in its dynamic mode, so the Standard/Padded
+/// branches need it too.
 fn apply_norm_decision_then(
     cmd: &mut Command,
     decision: &NormDecision,
@@ -441,12 +448,25 @@ fn norm_filter(decision: &NormDecision, target_lufs: f32, prefix: Option<&str>) 
     }
 }
 
+/// The log summary of `decision`. The `loudnorm` mode is not known until the
+/// encode has run; [`with_reported_mode`] fills it in from its stderr.
 fn norm_result(decision: &NormDecision) -> NormResult {
     match decision {
-        NormDecision::Standard(_) => NormResult::Standard,
-        NormDecision::Padded(_) => NormResult::Padded,
+        NormDecision::Standard(_) => NormResult::Standard { mode: None },
+        NormDecision::Padded(_) => NormResult::Padded { mode: None },
         NormDecision::Peak { gain_db } => NormResult::Peak { gain_db: *gain_db },
         NormDecision::Skipped => NormResult::Skipped,
+    }
+}
+
+/// `result` with the mode `loudnorm` reported in the encode's `stderr`, for the
+/// two results that ran it.
+fn with_reported_mode(result: NormResult, encode_stderr: &str) -> NormResult {
+    let mode = extract_normalization_type(encode_stderr);
+    match result {
+        NormResult::Standard { .. } => NormResult::Standard { mode },
+        NormResult::Padded { .. } => NormResult::Padded { mode },
+        other => other,
     }
 }
 
@@ -487,6 +507,67 @@ fn add_vorbis_vbr_args(cmd: &mut std::process::Command, quality: u8) {
 fn add_vorbis_cbr_args(cmd: &mut std::process::Command, bitrate_kbps: u32) {
     let rate = format!("{}k", bitrate_kbps);
     cmd.args(["-b:a", &rate, "-minrate", &rate, "-maxrate", &rate]);
+}
+
+/// The highest sample rate at which libvorbis does rate management at all.
+/// Above it every OGG Constant bitrate is refused (measured: 50 000 Hz
+/// encodes, 50 001, 56 000, 64 000, 88 200, 96 000 and 192 000 Hz do not);
+/// Variable (`-q:a`) still encodes there.
+pub(crate) const OGG_CONSTANT_MAX_RATE_HZ: u32 = 50_000;
+
+/// The highest OGG Constant bitrate (kbps) libvorbis accepts for one channel at
+/// `sample_rate`, or `None` when every offered option encodes. Only meaningful
+/// up to [`OGG_CONSTANT_MAX_RATE_HZ`].
+///
+/// Measured with hard rate management (`-b:a`/`-minrate`/`-maxrate`, see
+/// [`add_vorbis_cbr_args`]) on mono at 8, 11.025, 16, 22.05, 24, 32, 44.1 and
+/// 48 kHz; the value is the highest that encoded among 16, 24, 32, 36, 48, 64,
+/// 80, 90, 96, 100, 112 and 128. From 32 to 48 kHz all of 36-128 encode.
+pub(crate) fn ogg_constant_max_kbps(sample_rate: u32) -> Option<u32> {
+    match sample_rate {
+        0..=11_024 => Some(36),
+        11_025..=15_999 => Some(48),
+        16_000..=22_049 => Some(100),
+        22_050..=31_999 => Some(90),
+        _ => None,
+    }
+}
+
+/// A readable replacement for a failed encode that libvorbis refused because
+/// the OGG Constant bitrate is above its limit at this sample rate, or because
+/// the rate is above [`OGG_CONSTANT_MAX_RATE_HZ`].
+///
+/// FFmpeg reports that only as a failure to initialise the encoder. The file
+/// is not changed to fit (a lower bitrate or another sample rate would not be
+/// what was asked for), so it fails, saying what to pick instead. `None` when
+/// the failure is anything else.
+fn ogg_constant_refusal(
+    opts: &ProcessingOptions,
+    sample_rate: Option<u32>,
+) -> Option<anyhow::Error> {
+    if opts.output_format != OutputFormat::Ogg || opts.ogg_mode != OggMode::Constant {
+        return None;
+    }
+    let sr = sample_rate?;
+    if sr > OGG_CONSTANT_MAX_RATE_HZ {
+        return Some(anyhow!(
+            "OGG Constant cannot be encoded at this file's {} Hz: libvorbis has no constant \
+             bitrate above {} Hz. Use the Variable mode, or convert the source to 48 kHz.",
+            sr,
+            OGG_CONSTANT_MAX_RATE_HZ
+        ));
+    }
+    let max = ogg_constant_max_kbps(sr)?;
+    (opts.bitrate_kbps > max).then(|| {
+        anyhow!(
+            "OGG Constant {} kbps cannot be encoded at this file's {} Hz: libvorbis allows at \
+             most {} kbps for mono at that rate. Pick {} kbps or less, or the Variable mode.",
+            opts.bitrate_kbps,
+            sr,
+            max,
+            max
+        )
+    })
 }
 
 /// Average audio bitrate of an Ogg Vorbis file in kbps: the bytes of its audio
@@ -575,10 +656,12 @@ pub fn ogg_bitrate_range_line(min_kbps: f64, max_kbps: f64, files: usize) -> Str
 const OPUS_VOIP_MAX_KBPS: u32 = 48;
 const OPUS_LOW_RATE_APPLICATION: &str = "voip";
 
-/// Filter that turns whatever the source has into one channel. It belongs in
-/// the filter prefix that the loudness measurement also sees, so that
-/// normalization corrects whatever level the downmix produces (a bare `-ac 1`
-/// at encode time would run after the loudnorm and peak limiting).
+/// Filter that turns whatever the source has into one channel, for every
+/// output format. It belongs in the filter prefix that the loudness
+/// measurement also sees, so that normalization corrects whatever level the
+/// downmix produces (a bare `-ac 1` at encode time would run after the loudnorm
+/// and peak limiting). A recording with the voice on one channel only comes out
+/// 6 dB down; normalization restores that, without it the file stays quieter.
 /// `aformat` rather than `pan=mono|...c1`, which fails on mono sources.
 const MONO_DOWNMIX_FILTER: &str = "aformat=channel_layouts=mono";
 
@@ -640,7 +723,9 @@ fn partial_path(output: &Path) -> std::path::PathBuf {
 /// So: encode to a sibling scratch name and rename on success. Rename within one
 /// directory is atomic on both Windows and POSIX, and `std::fs::rename` replaces
 /// an existing destination on both.
-fn run_encode(cmd: &mut Command, output: &Path) -> Result<()> {
+///
+/// Returns FFmpeg's stderr, where `loudnorm` reports the mode it used.
+fn run_encode(cmd: &mut Command, output: &Path) -> Result<String> {
     let partial = partial_path(output);
     cmd.arg(&partial);
 
@@ -671,7 +756,8 @@ fn run_encode(cmd: &mut Command, output: &Path) -> Result<()> {
             partial.display(),
             e
         )
-    })
+    })?;
+    Ok(String::from_utf8_lossy(&final_output.stderr).into_owned())
 }
 
 /// Reads a raw little-endian f32 stream directly into a `Vec<f32>`.
@@ -756,8 +842,9 @@ fn read_f32le_stream(reader: &mut impl Read) -> Result<Vec<f32>> {
 ///
 /// **Loudnorm correctness:** All loudness/peak measurements (pass-1 stats) are
 /// performed on the DSP-processed audio (written to a temp WAV file), not the
-/// original input. This ensures the linear normalization in pass-2 operates on
-/// the same signal that was measured, producing correct target loudness.
+/// original input. This ensures the normalization in pass-2 (linear or dynamic,
+/// whichever `loudnorm` picks; see [`loudnorm_pass2_filter`]) operates on the
+/// same signal that was measured, producing correct target loudness.
 ///
 /// `trim` is the silence trim picked for this file (see [`plan_trim`]). A
 /// threshold trim is appended behind the clean-up chain and in front of the
@@ -881,8 +968,37 @@ fn process_with_rust_dsp(
     // We run it on the post-de-esser samples (the earliest point in Rust memory);
     // the de-esser is a subtle HF filter that won't materially affect broadband
     // RMS noise-floor estimation.
+    //
+    // The expander's threshold sits above this floor, so it is only trusted
+    // when the take has real pauses: the floor well under the voice. On a take
+    // without them the "floor" is quiet speech, and the stage is left out.
+    let log_line = |msg: String| {
+        if let Some(tx) = &opts.log {
+            let name = input.file_name().unwrap_or_default().to_string_lossy();
+            let _ = tx.send(AppMsg::Log(format!("{name}: {msg}")));
+        }
+    };
     let expander_noise_floor = if opts.automixer_expander {
-        audio_effects::estimate_noise_floor_db(&processed, dsp_sr)
+        match audio_effects::estimate_floor_and_voice_db(&processed, dsp_sr) {
+            Some((floor, voice)) if voice - floor >= audio_effects::EXPANDER_MIN_SPREAD_DB => {
+                log_line(format!(
+                    "expander: room at {floor:.1} dBFS, turning down what stays under {:.1} dBFS",
+                    audio_effects::expander_threshold_db(floor, opts.automixer_expander_safety_pct)
+                ));
+                Some(floor)
+            }
+            Some(_) => {
+                log_line(
+                    "expander left out: no pauses quiet enough to tell the room from the voice"
+                        .to_owned(),
+                );
+                None
+            }
+            None => {
+                log_line("expander left out: too short to measure the room".to_owned());
+                None
+            }
+        }
     } else {
         None
     };
@@ -898,13 +1014,22 @@ fn process_with_rust_dsp(
         // Look for the deep-filter binary in the models folder next to our exe.
         let dfn_path = audio_effects::dfn3_binary_path(ffmpeg)
             .ok_or_else(|| anyhow!("cannot locate {}", audio_effects::DFN3_BINARY))?;
-        processed = audio_effects::apply_dereverb_dfn3(&processed, &params, &dfn_path, ffmpeg)?;
+        let (wet, dry_tail) =
+            audio_effects::apply_dereverb_dfn3_reporting(&processed, &params, &dfn_path, ffmpeg)?;
+        processed = wet;
+        if dry_tail > 0 {
+            log_line(format!(
+                "DeepFilterNet3 returned {dry_tail} samples ({:.0} ms) short; the end of the take \
+                 was left unprocessed",
+                dry_tail as f32 * 1000.0 / dsp_sr as f32
+            ));
+        }
     }
 
     // --- Downward Expander (after dereverb, before spectral gate / nnnoise) ---
-    // Uses the noise floor estimated on the pre-dereverb signal.
-    // If estimation returned None (file too short / too little low-level content),
-    // the stage is silently bypassed for this file.
+    // Uses the noise floor estimated on the pre-dereverb signal. When that
+    // estimate was not usable the stage is bypassed for this file, and the log
+    // above says why.
     if opts.automixer_expander {
         if let Some(noise_floor_db) = expander_noise_floor {
             let params = audio_effects::ExpanderParams {
@@ -947,10 +1072,7 @@ fn process_with_rust_dsp(
             }
             None => "adaptive EQ left out, nothing to measure".to_owned(),
         };
-        if let Some(tx) = &opts.log {
-            let name = input.file_name().unwrap_or_default().to_string_lossy();
-            let _ = tx.send(AppMsg::Log(format!("{name}: {description}")));
-        }
+        log_line(description);
     }
 
     // The trim runs in step 6, downstream of this buffer, so a take that is
@@ -1092,8 +1214,9 @@ fn process_with_rust_dsp(
         )
     } else {
         // No normalization requested at all -- still must restore the
-        // original sample rate, since the DSP stage above always runs at a
-        // fixed 48kHz and the temp WAV we're now reading is 48kHz too.
+        // original sample rate: with nnnoiseless or DeepFilterNet3 on, the DSP
+        // stage above ran at 48 kHz and the temp WAV we're now reading is
+        // 48 kHz too (otherwise `-ar` is a no-op).
         //
         // With nothing to normalize, the clean-up chain is all the model can be
         // given to hear.
@@ -1113,13 +1236,14 @@ fn process_with_rust_dsp(
             None => post_filters,
         };
         cmd.args(["-af", &filter, "-ar", &source_sr.to_string()]);
-        NormResult::Skipped
+        NormResult::Off
     };
 
     add_format_args(&mut cmd, opts);
-    run_encode(&mut cmd, output)?;
+    let stderr = run_encode(&mut cmd, output)
+        .map_err(|e| ogg_constant_refusal(opts, Some(source_sr)).unwrap_or(e))?;
 
-    Ok(norm_result)
+    Ok(with_reported_mode(norm_result, &stderr))
 }
 
 // ---------------------------------------------------------------------------
@@ -1188,12 +1312,13 @@ pub fn process_single_file(
     // take, so it follows the normalization instead (see below), and the
     // measurements see the whole take.
     //
-    // For a format that is always mono the downmix leads the prefix, for the
-    // same reason: every measurement and the encode must hear the mono signal.
-    let mono = opts
-        .output_format
-        .forces_mono()
-        .then(|| MONO_DOWNMIX_FILTER.to_string());
+    // Every output is mono -- VOCAN is for dubbing takes, which are mono by
+    // nature, and a stereo stream would split a low bitrate between two
+    // channels (and push libvorbis's Constant minimum from 32 to 45 kbps at
+    // 44.1/48 kHz). The downmix leads the prefix for the same reason as the
+    // trim: every measurement and the encode must hear the mono signal. (The
+    // Automixer path is mono from its first pass.)
+    let mono = Some(MONO_DOWNMIX_FILTER.to_string());
     let prefix_owned = join_filters(
         mono.clone(),
         match &trim {
@@ -1249,13 +1374,22 @@ pub fn process_single_file(
         if let Some(cut) = cut {
             cmd.args(["-af", &cut]);
         }
-        NormResult::Skipped
+        NormResult::Off
     };
 
     add_format_args(&mut cmd, opts);
-    run_encode(&mut cmd, &output)?;
+    // The source rate is only probed when normalization needed it; on a failed
+    // OGG Constant encode it is probed here, to tell a libvorbis limit apart
+    // from any other failure (a failure path, so the process costs nothing on
+    // a run that works).
+    let stderr = run_encode(&mut cmd, &output).map_err(|e| {
+        let ogg_constant =
+            opts.output_format == OutputFormat::Ogg && opts.ogg_mode == OggMode::Constant;
+        let sr = ogg_constant.then(|| probe_input(input, ffmpeg).0).flatten();
+        ogg_constant_refusal(opts, sr).unwrap_or(e)
+    })?;
 
-    Ok(norm_result)
+    Ok(with_reported_mode(norm_result, &stderr))
 }
 
 #[cfg(test)]
@@ -1465,6 +1599,40 @@ mod tests {
     }
 
     #[test]
+    fn every_ogg_constant_option_is_within_the_libvorbis_limit_from_32_to_48_khz() {
+        for sr in [32_000, 44_100, 48_000] {
+            assert_eq!(ogg_constant_max_kbps(sr), None, "{sr}");
+        }
+        // Below that the top options are refused (measured).
+        assert_eq!(ogg_constant_max_kbps(16_000), Some(100));
+        assert_eq!(ogg_constant_max_kbps(22_050), Some(90));
+        assert_eq!(ogg_constant_max_kbps(8_000), Some(36));
+    }
+
+    #[test]
+    fn ogg_constant_refusal_names_only_a_bitrate_over_the_limit() {
+        let mut opts = ProcessingOptions {
+            output_format: OutputFormat::Ogg,
+            ogg_mode: OggMode::Constant,
+            bitrate_kbps: 128,
+            ..Default::default()
+        };
+        assert!(ogg_constant_refusal(&opts, Some(16_000)).is_some());
+        assert!(ogg_constant_refusal(&opts, Some(48_000)).is_none());
+        // No rate management at all above 50 kHz, at any bitrate.
+        opts.bitrate_kbps = 36;
+        assert!(ogg_constant_refusal(&opts, Some(96_000)).is_some());
+        assert!(ogg_constant_refusal(&opts, Some(50_000)).is_none());
+        opts.bitrate_kbps = 128;
+        assert!(ogg_constant_refusal(&opts, None).is_none());
+        opts.bitrate_kbps = 64;
+        assert!(ogg_constant_refusal(&opts, Some(16_000)).is_none());
+        opts.ogg_mode = OggMode::Variable;
+        opts.bitrate_kbps = 128;
+        assert!(ogg_constant_refusal(&opts, Some(16_000)).is_none());
+    }
+
+    #[test]
     fn ogg_constant_never_uses_a_quality_scale() {
         for &kbps in OutputFormat::Ogg.bitrate_options() {
             let a = format_args_of(OutputFormat::Ogg, kbps);
@@ -1539,8 +1707,9 @@ mod tests {
 
     #[test]
     fn apply_peak_decision_restores_source_sample_rate_even_when_it_differs_from_44100() {
-        // Regression test: the Rust-DSP (Automixer) pipeline always measures
-        // and encodes at 48kHz internally, so `apply_norm_decision` must
+        // Regression test: the Rust-DSP (Automixer) pipeline measures and
+        // encodes at 48 kHz whenever nnnoiseless or DeepFilterNet3 is on, so
+        // `apply_norm_decision` must
         // restore whatever `source_sr` the *original* input actually had --
         // previously this branch never set `-ar` at all, silently leaving
         // Automixer output stuck at 48kHz whenever normalization fell back
@@ -1729,7 +1898,7 @@ mod tests {
              highpass=f=40:poles=2:width_type=q:width=1.0,highpass=f=40:poles=1,\
              equalizer=f=310:width_type=q:width=0.339:g=-2.5,\
              equalizer=f=2970:width_type=q:width=0.271:g=1.7,\
-             acompressor=threshold=0.251:ratio=4:attack=5:release=80:makeup=4"
+             acompressor=threshold=0.251:ratio=4:attack=5:release=80:makeup=1.585"
         );
     }
 
@@ -1870,8 +2039,8 @@ mod tests {
     fn apply_skipped_decision_without_prefix_still_restores_sample_rate() {
         // Regression test: previously this branch added no args at all,
         // which meant the Automixer pipeline's Skipped fallback (e.g. a
-        // fully silent file) left the output at the DSP stage's fixed
-        // 48kHz instead of the original source rate.
+        // fully silent file) left the output at the DSP stage's 48 kHz
+        // (with nnnoiseless or DeepFilterNet3 on) instead of the source rate.
         let mut cmd = Command::new("ffmpeg");
         apply_norm_decision(&mut cmd, &NormDecision::Skipped, -16.0, 48000, None);
         assert_eq!(args_of(&cmd), vec!["-ar", "48000"]);

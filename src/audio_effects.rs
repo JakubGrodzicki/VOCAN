@@ -33,11 +33,25 @@ fn silent_command(bin: &Path) -> Command {
 // MODULE 1: Spectral Gate
 // ===========================================================================
 
+/// Settings for [`apply_spectral_gate`], a per-frequency downward expander.
 pub struct SpectralGateParams {
+    /// Level below which a frequency bin is turned down, in dBFS of
+    /// **broadband noise RMS**: white noise at an RMS of `threshold_db` dBFS
+    /// puts every bin right at the threshold. Tones read higher on this scale
+    /// (a sine concentrates its energy in one bin), so voiced speech sits well
+    /// above it; what it reaches is noise and the quietest, most diffuse parts
+    /// of a take.
     pub threshold_db: f32,
+    /// Expansion ratio below the threshold: at 2.0 a bin 10 dB under the
+    /// threshold is turned down another 10 dB.
     pub ratio: f32,
     pub attack_s: f32,
     pub release_s: f32,
+    /// The most a bin is ever turned down, in dB (negative). Keeps the gate a
+    /// gentle clean-up rather than a hard gate: it runs before normalization,
+    /// so on a quietly recorded take the quiet high bins of consonants can sit
+    /// under the threshold, and without a floor they would be taken out.
+    pub max_reduction_db: f32,
 }
 
 impl Default for SpectralGateParams {
@@ -47,6 +61,7 @@ impl Default for SpectralGateParams {
             ratio: 2.0,
             attack_s: 0.002,
             release_s: 0.080,
+            max_reduction_db: -12.0,
         }
     }
 }
@@ -93,7 +108,16 @@ pub fn apply_spectral_gate(
             .max(ifft.get_inplace_scratch_len())
     ];
 
-    let threshold_lin = 10f32.powf(p.threshold_db / 20.0);
+    // The bins are compared unnormalized, so the threshold is brought onto
+    // their scale instead. White noise of RMS sigma has an expected bin
+    // magnitude of sigma * sqrt(sum w^2); scaling the threshold by the same
+    // factor is what makes `threshold_db` mean dBFS of noise RMS. Compared
+    // against the bare `10^(dB/20)`, as this once was, the -45 dB default
+    // only touched noise below about -74 dBFS (sqrt(sum w^2) ~ 27.7, +28.9 dB,
+    // for a 2048-point Hann window).
+    let window_noise_gain = window.iter().map(|w| w * w).sum::<f32>().sqrt();
+    let threshold_lin = 10f32.powf(p.threshold_db / 20.0) * window_noise_gain;
+    let min_gain = 10f32.powf(p.max_reduction_db.min(0.0) / 20.0);
     let ratio = p.ratio.max(1.0);
     // Expansion exponent, hoisted out of the per-bin loop. The default ratio of
     // 2.0 makes this exactly 1.0, where the gain is just the level ratio and no
@@ -178,7 +202,8 @@ pub fn apply_spectral_gate(
                     } else {
                         (gate_exp * x.log2()).exp2()
                     };
-                    g.max(0.0)
+                    // `max` also keeps a NaN from reaching the output.
+                    g.max(min_gain)
                 } else {
                     1.0
                 };
@@ -890,7 +915,8 @@ impl Default for DereverbParams {
 }
 
 /// Writes f32 mono samples at 48 kHz to a WAV file using `hound`.
-fn write_wav_f32(path: &Path, samples: &[f32]) -> Result<()> {
+/// Writes `samples` followed by `tail_zeros` samples of digital silence.
+fn write_wav_f32(path: &Path, samples: &[f32], tail_zeros: usize) -> Result<()> {
     let spec = hound::WavSpec {
         sample_rate: 48000,
         bits_per_sample: 32,
@@ -899,7 +925,7 @@ fn write_wav_f32(path: &Path, samples: &[f32]) -> Result<()> {
     };
     let mut writer = hound::WavWriter::create(path, spec)
         .with_context(|| format!("cannot create WAV file: {}", path.display()))?;
-    for &s in samples {
+    for &s in samples.iter().chain(std::iter::repeat_n(&0.0, tail_zeros)) {
         writer.write_sample(s)?;
     }
     writer.finalize()?;
@@ -1017,12 +1043,27 @@ pub fn dfn3_available(ffmpeg: &Path) -> bool {
     dfn3_binary_path(ffmpeg).is_some_and(|p| p.is_file())
 }
 
+/// [`apply_dereverb_dfn3_reporting`] without the report.
 pub fn apply_dereverb_dfn3(
     samples_48k_mono: &[f32],
     params: &DereverbParams,
     dfn_binary: &Path,
-    _ffmpeg: &Path,
+    ffmpeg: &Path,
 ) -> Result<Vec<f32>> {
+    apply_dereverb_dfn3_reporting(samples_48k_mono, params, dfn_binary, ffmpeg).map(|(out, _)| out)
+}
+
+/// Runs DeepFilterNet3 over the take and mixes it with the dry signal.
+///
+/// Also returns how many samples at the end had to be filled with the dry
+/// signal because the model's output came back short. That is 0 with DFN3's
+/// own delay (the input is padded for it); the pipeline logs anything else.
+pub fn apply_dereverb_dfn3_reporting(
+    samples_48k_mono: &[f32],
+    params: &DereverbParams,
+    dfn_binary: &Path,
+    _ffmpeg: &Path,
+) -> Result<(Vec<f32>, usize)> {
     if !dfn_binary.exists() {
         anyhow::bail!("deep-filter binary not found at: {}", dfn_binary.display());
     }
@@ -1037,7 +1078,14 @@ pub fn apply_dereverb_dfn3(
     }
     .context("cannot create temp wav input")?;
     let wav_in_path = temp_wav_in.path().to_path_buf();
-    write_wav_f32(&wav_in_path, samples_48k_mono)?;
+    // `-D` (below) compensates the model's delay by dropping its first
+    // `delay` output samples -- about 1440 at 48 kHz (fft 960 - hop 480 +
+    // 2 lookahead hops), 30 ms -- without padding the end, and the last partial
+    // hop is never computed. Fed the bare take, the CLI therefore returns a
+    // signal ~30-40 ms short, and the end of every take would stay unprocessed.
+    // Silence appended here gives the model the lookahead it needs to finish
+    // the real samples; the surplus output is cut off at step 5.
+    write_wav_f32(&wav_in_path, samples_48k_mono, DFN3_TAIL_PAD_SAMPLES)?;
 
     // 2. DeepFilterNet3 inference.
     // We use a dedicated temp directory and take the first produced WAV
@@ -1079,52 +1127,79 @@ pub fn apply_dereverb_dfn3(
     // 4. Read output WAV using hound (no FFmpeg subprocess needed).
     let wet = read_wav_f32(&wav_out_path)?;
 
-    // 5. Dry/wet mix. With -D, wet is already sample-accurate synchronized.
+    // 5. Dry/wet mix. With -D, wet is aligned with the input from its first
+    //    sample; thanks to the tail padding it is also longer than the input,
+    //    and the surplus (the processed silence) is dropped here.
     let mix = params.mix.clamp(0.0, 1.0);
     let n = samples_48k_mono.len().min(wet.len());
     let mut out_samples = Vec::with_capacity(samples_48k_mono.len());
     for i in 0..n {
         out_samples.push(samples_48k_mono[i] * (1.0 - mix) + wet[i] * mix);
     }
-    // If wet was shorter (it shouldn't be), fill with dry.
+    // Only a deep-filter build with a much larger delay than DFN3's could still
+    // come back short. The take keeps its full length either way: the missing
+    // end is filled with the dry signal rather than cut off.
     out_samples.extend(samples_48k_mono.iter().skip(n).copied());
 
-    Ok(out_samples)
+    Ok((out_samples, samples_48k_mono.len() - n))
 }
+
+/// Silence appended to the DeepFilterNet3 input: 100 ms at 48 kHz, over three
+/// times the model's delay plus one hop.
+const DFN3_TAIL_PAD_SAMPLES: usize = 4_800;
 
 // ===========================================================================
 // MODULE 5: Smart Downward Expander (noise-floor-based, bounded)
 // ===========================================================================
 //
-// Detects a noise floor via windowed RMS analysis, then applies a gentle,
-// bounded downward expansion to content sitting below that floor.
+// Detects the room's noise floor via windowed RMS analysis, then turns down
+// whatever stays at that level -- the pauses, where only the room is heard --
+// by a bounded amount. The threshold sits a few dB *above* the floor, so the
+// room tone itself falls under it; speech, well above the floor, passes.
 // This is NOT a hard gate — attenuation is capped at the selected reduction
 // profile's dB value, and a soft knee + hold time prevent chattering.
 //
 // Pipeline placement: after dereverb (DFN3), before spectral gate / nnnoise.
 // Noise floor estimation runs on the pre-dereverb signal (the earliest
-// in-memory samples available in Rust).
+// in-memory samples available in Rust). When DFN3 runs, the pauses it leaves
+// are quieter still, so they fall further under the threshold.
 
-/// Minimum margin in dB (maps to 0% on the Safety Margin slider).
-const MARGIN_DB_MIN: f32 = 2.0;
-/// Maximum margin in dB (maps to 100% on the Safety Margin slider).
-const MARGIN_DB_MAX: f32 = 8.0;
-
-/// Converts the UI-facing safety percentage (0–100) to an internal margin in dB.
+/// Threshold offset above the noise floor at 100% Safety (most conservative).
 ///
-/// Higher percentage = more conservative = larger margin = less aggressive.
-/// This is the core safety mechanism: the threshold sits `margin_db` below
-/// the detected noise floor, so breaths, room tone, and quiet vocal nuance
-/// are never touched.
-pub fn safety_pct_to_margin_db(safety_pct: f32) -> f32 {
+/// The level detector rises fast and falls slowly, so in a pause it reads a
+/// little above the room's RMS; with the 3 dB knee under the threshold, about
+/// 4 dB is the least that still takes steady room tone to the full reduction.
+const OFFSET_DB_SAFEST: f32 = 4.0;
+/// Threshold offset above the noise floor at 0% Safety (least conservative):
+/// also reaches soft breaths and the quietest reverb tails.
+const OFFSET_DB_BOLDEST: f32 = 10.0;
+
+/// The level spread a take must have between its pauses (the noise floor) and
+/// its voice before the expander touches it. A take without real pauses --
+/// wall-to-wall speech, or a steady signal -- has its "floor" in the speech
+/// itself, and a threshold above that would turn the voice down.
+pub const EXPANDER_MIN_SPREAD_DB: f32 = 20.0;
+
+/// Converts the UI-facing safety percentage (0–100) to the threshold's offset
+/// above the noise floor, in dB.
+///
+/// Higher percentage = more conservative = smaller offset = only material
+/// right at the room's level is turned down.
+pub fn safety_pct_to_offset_db(safety_pct: f32) -> f32 {
     let pct = safety_pct.clamp(0.0, 100.0);
-    MARGIN_DB_MIN + (pct / 100.0) * (MARGIN_DB_MAX - MARGIN_DB_MIN)
+    OFFSET_DB_BOLDEST - (pct / 100.0) * (OFFSET_DB_BOLDEST - OFFSET_DB_SAFEST)
+}
+
+/// The expander's threshold for a take with this noise floor and setting.
+pub fn expander_threshold_db(noise_floor_db: f32, safety_pct: f32) -> f32 {
+    noise_floor_db + safety_pct_to_offset_db(safety_pct)
 }
 
 /// Parameters for the downward expander.
 ///
-/// `safety_pct` is the UI-facing source of truth (0–100%). `margin_db` is
-/// derived from it at call time via `safety_pct_to_margin_db`.
+/// `safety_pct` is the UI-facing source of truth (0–100%). The threshold's
+/// offset above the noise floor is derived from it at call time via
+/// [`safety_pct_to_offset_db`].
 /// `reduction_profile` determines the maximum attenuation (bounded, not -inf).
 /// The remaining fields are advanced/hidden — sane defaults are provided.
 pub struct ExpanderParams {
@@ -1169,6 +1244,35 @@ impl Default for ExpanderParams {
 /// **Must run on the raw/pre-dereverb signal** — denoising distorts the
 /// floor characteristic and will bias the estimate.
 pub fn estimate_noise_floor_db(samples: &[f32], sample_rate: u32) -> Option<f32> {
+    let mut levels = window_levels_db(samples, sample_rate)?;
+    Some(percentile_db(&mut levels, 0.12))
+}
+
+/// The noise floor (p12, as [`estimate_noise_floor_db`]) and the voice level
+/// (p95) of a take, from one pass over it.
+///
+/// `None` in the same cases as [`estimate_noise_floor_db`]. The caller compares
+/// the two against [`EXPANDER_MIN_SPREAD_DB`] to tell a take with real pauses
+/// from one whose "floor" is speech.
+pub fn estimate_floor_and_voice_db(samples: &[f32], sample_rate: u32) -> Option<(f32, f32)> {
+    let mut levels = window_levels_db(samples, sample_rate)?;
+    let floor = percentile_db(&mut levels, 0.12);
+    let voice = percentile_db(&mut levels, 0.95);
+    Some((floor, voice))
+}
+
+/// The `p`-quantile of `levels` (non-empty), found in O(n) by partitioning.
+fn percentile_db(levels: &mut [f32], p: f32) -> f32 {
+    let idx = ((levels.len() as f32 * p).round() as usize).min(levels.len() - 1);
+    levels.select_nth_unstable_by(idx, |a, b| {
+        a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    levels[idx]
+}
+
+/// RMS level in dB of every 25 ms window (50% overlap) that is not digital
+/// silence, or `None` when there are fewer than 10 of them.
+fn window_levels_db(samples: &[f32], sample_rate: u32) -> Option<Vec<f32>> {
     if samples.is_empty() || sample_rate == 0 {
         return None;
     }
@@ -1234,25 +1338,14 @@ pub fn estimate_noise_floor_db(samples: &[f32], sample_rate: u32) -> Option<f32>
     }
 
     // Need at least 10 valid windows for a reliable percentile.
-    if rms_db_values.len() < 10 {
-        return None;
-    }
-
-    // Take p12 (12th percentile). Only that one order statistic is needed, so
-    // partition around it in O(n) instead of fully sorting the distribution.
-    let idx = (rms_db_values.len() as f32 * 0.12).round() as usize;
-    let idx = idx.min(rms_db_values.len() - 1);
-    rms_db_values.select_nth_unstable_by(idx, |a, b| {
-        a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
-    });
-
-    Some(rms_db_values[idx])
+    (rms_db_values.len() >= 10).then_some(rms_db_values)
 }
 
 /// Applies a bounded downward expander to the signal.
 ///
-/// The expander reduces gain for content below `threshold_db` (derived from
-/// the noise floor minus the safety margin), with a soft knee transition.
+/// The expander reduces gain for content below its threshold -- the noise
+/// floor plus an offset set by the Safety slider (see
+/// [`expander_threshold_db`]) -- with a soft knee transition.
 /// Attenuation is capped at `reduction_profile.db()` — this is bounded
 /// expansion, not a hard gate to -inf.
 ///
@@ -1281,8 +1374,7 @@ pub fn apply_expander_inplace(
     let frames = buf.len() / ch;
 
     // Derive parameters.
-    let margin_db = safety_pct_to_margin_db(params.safety_pct);
-    let threshold_db = noise_floor_db - margin_db;
+    let threshold_db = expander_threshold_db(noise_floor_db, params.safety_pct);
     let max_reduction_db = params.reduction_profile.db();
     let knee_db = params.knee_db.max(0.1);
     let min_gain_lin = 10.0f32.powf(max_reduction_db / 20.0); // capped, never 0
@@ -1534,21 +1626,30 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // safety_pct_to_margin_db -- formula documented in README:
-    // margin_db = 2.0 + (pct/100) * (8.0 - 2.0)
+    // safety_pct_to_offset_db -- the threshold's offset above the noise floor:
+    // offset_db = 10.0 - (pct/100) * (10.0 - 4.0)
     // -----------------------------------------------------------------------
 
     #[test]
-    fn safety_pct_to_margin_db_matches_formula_at_endpoints_and_midpoint() {
-        assert!((safety_pct_to_margin_db(0.0) - 2.0).abs() < 1e-6);
-        assert!((safety_pct_to_margin_db(50.0) - 5.0).abs() < 1e-6);
-        assert!((safety_pct_to_margin_db(100.0) - 8.0).abs() < 1e-6);
+    fn safety_pct_to_offset_db_matches_formula_at_endpoints_and_midpoint() {
+        assert!((safety_pct_to_offset_db(0.0) - 10.0).abs() < 1e-6);
+        assert!((safety_pct_to_offset_db(50.0) - 7.0).abs() < 1e-6);
+        assert!((safety_pct_to_offset_db(100.0) - 4.0).abs() < 1e-6);
     }
 
     #[test]
-    fn safety_pct_to_margin_db_clamps_out_of_range_input() {
-        assert!((safety_pct_to_margin_db(-10.0) - 2.0).abs() < 1e-6);
-        assert!((safety_pct_to_margin_db(150.0) - 8.0).abs() < 1e-6);
+    fn safety_pct_to_offset_db_clamps_out_of_range_input() {
+        assert!((safety_pct_to_offset_db(-10.0) - 10.0).abs() < 1e-6);
+        assert!((safety_pct_to_offset_db(150.0) - 4.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn expander_threshold_sits_above_the_noise_floor() {
+        // The pauses sit *at* the floor. A threshold under it (as this once
+        // was) never sees them, so the expander did nothing without DFN3.
+        for pct in [0.0, 50.0, 100.0] {
+            assert!(expander_threshold_db(-60.0, pct) > -60.0, "{pct}%");
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1693,9 +1794,81 @@ mod tests {
         );
     }
 
+    /// 2 s of room tone at `floor_rms_dbfs`, 1 s of a tone `voice_above_db` over
+    /// it, 2 s of room tone again; the floor is estimated on the take itself,
+    /// as the pipeline does. The pauses are long because the gain closes with
+    /// the 200 ms release: it takes most of a second to settle.
+    fn expand_take(
+        floor_rms_dbfs: f32,
+        voice_above_db: f32,
+        safety_pct: f32,
+    ) -> (Vec<f32>, Vec<f32>) {
+        let sr = 48_000usize;
+        let noise_amp = 10f32.powf(floor_rms_dbfs / 20.0) * 3f32.sqrt();
+        let mut take = xorshift_noise(2 * sr, noise_amp, 11);
+        let voice_amp = 10f32.powf((floor_rms_dbfs + voice_above_db) / 20.0) * 2f32.sqrt();
+        let noise_mid = xorshift_noise(sr, noise_amp, 12);
+        take.extend(
+            sine_wave(300.0, sr as u32, 1.0, voice_amp)
+                .iter()
+                .zip(&noise_mid)
+                .map(|(v, n)| v + n),
+        );
+        take.extend(xorshift_noise(2 * sr, noise_amp, 13));
+        let (floor, voice) = estimate_floor_and_voice_db(&take, sr as u32).expect("levels");
+        assert!(
+            voice - floor >= EXPANDER_MIN_SPREAD_DB,
+            "fixture has no pauses"
+        );
+        let params = ExpanderParams {
+            safety_pct,
+            ..Default::default()
+        };
+        let mut out = take.clone();
+        apply_expander_inplace(&mut out, sr as u32, 1, &params, floor);
+        (take, out)
+    }
+
+    fn change_db(input: &[f32], output: &[f32]) -> f32 {
+        20.0 * (rms(output) / rms(input)).log10()
+    }
+
+    #[test]
+    fn apply_expander_turns_the_room_tone_in_pauses_down_by_the_profile() {
+        // Without DFN3, as a plain recording: the pauses are room tone at the
+        // floor, and they are what the expander is for.
+        for pct in [0.0, 50.0, 100.0] {
+            let (take, out) = expand_take(-60.0, 40.0, pct);
+            // The last 0.5 s of the closing pause, after release and hold.
+            let tail = take.len() - 24_000..take.len();
+            let change = change_db(&take[tail.clone()], &out[tail]);
+            assert!(
+                (-13.0..=-10.0).contains(&change),
+                "safety {pct}%: room tone changed by {change:.2} dB, expected about -12"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_expander_leaves_the_voice_alone() {
+        // A voice 20 dB over the room passes untouched even at 0% safety.
+        let (take, out) = expand_take(-60.0, 20.0, 0.0);
+        let voice = 2 * 48_000 + 4_800..3 * 48_000 - 4_800;
+        let change = change_db(&take[voice.clone()], &out[voice]);
+        assert!(change.abs() < 0.5, "voice changed by {change:.2} dB");
+    }
+
+    #[test]
+    fn a_take_without_pauses_shows_too_little_spread_for_the_expander() {
+        // Steady material: the "floor" is the material itself.
+        let steady = sine_wave(300.0, 48_000, 2.0, 0.1);
+        let (floor, voice) = estimate_floor_and_voice_db(&steady, 48_000).unwrap();
+        assert!(voice - floor < EXPANDER_MIN_SPREAD_DB);
+    }
+
     #[test]
     fn apply_expander_deeply_quiet_signal_settles_near_reduction_profile_cap() {
-        // A very quiet, sustained tone far below (noise_floor - margin), held
+        // A very quiet, sustained tone far below the threshold, held
         // long enough (2s >> attack/release/hold time constants) for the
         // envelope to fully settle to the profile's capped attenuation.
         let sr = 48000u32;
@@ -1722,13 +1895,57 @@ mod tests {
     // -----------------------------------------------------------------------
     // apply_spectral_gate
     //
-    // The gate compares FFT-bin magnitudes (unnormalized) against a
-    // dB-derived linear threshold, so its absolute numeric behavior depends
-    // on FFT-size/window normalization details. Rather than assert exact
-    // gain values (which would require running the real FFT to verify),
-    // these tests stick to invariants that hold regardless of that scale:
-    // output length, finiteness, and monotonicity in input level.
+    // The invariants (length, finiteness, monotonicity) come first; the
+    // calibration tests after them pin what `threshold_db` means: dBFS of
+    // broadband noise RMS, with the reduction capped at `max_reduction_db`.
     // -----------------------------------------------------------------------
+
+    /// White noise at an RMS of `dbfs`. Uniform noise in [-a, a] has RMS a/sqrt(3).
+    fn noise_at_rms_dbfs(len: usize, dbfs: f32, seed: u32) -> Vec<f32> {
+        xorshift_noise(len, 10f32.powf(dbfs / 20.0) * 3f32.sqrt(), seed)
+    }
+
+    /// Output level relative to input, in dB, over the middle of the signal
+    /// (away from the STFT's edges).
+    fn gate_change_db(input: &[f32]) -> f32 {
+        let out = apply_spectral_gate(input, 48000, 1, &SpectralGateParams::default()).unwrap();
+        let mid = input.len() / 4..input.len() * 3 / 4;
+        20.0 * (rms(&out[mid.clone()]) / rms(&input[mid])).log10()
+    }
+
+    #[test]
+    fn apply_spectral_gate_turns_room_noise_well_under_the_threshold_down_by_the_cap() {
+        // -65 dBFS is a typical booth floor, 20 dB under the -45 threshold: at
+        // ratio 2 it would be turned down by 20 dB, the cap stops it at 12.
+        let change = gate_change_db(&noise_at_rms_dbfs(96_000, -65.0, 7));
+        assert!(
+            (-13.0..=-10.5).contains(&change),
+            "expected about -12 dB, got {change:.2} dB"
+        );
+    }
+
+    #[test]
+    fn apply_spectral_gate_leaves_noise_well_over_the_threshold_alone() {
+        // Broadband content 15 dB over the threshold must pass: this is the
+        // level of a quiet fricative, not of a room.
+        let change = gate_change_db(&noise_at_rms_dbfs(96_000, -30.0, 7));
+        assert!(change > -1.5, "expected near 0 dB, got {change:.2} dB");
+    }
+
+    #[test]
+    fn apply_spectral_gate_acts_on_noise_under_minus_45_dbfs() {
+        // Noise 10 dB under the threshold is turned down, by less than the
+        // cap. Before the calibration fix the gate touched nothing above about
+        // -74 dBFS. (The per-bin envelope rises fast and falls slowly, so it
+        // follows the peaks of the noise, a few dB over its RMS: the reduction
+        // sets in a few dB under the nominal threshold, and noise right at -45
+        // dBFS passes nearly untouched.)
+        let change = gate_change_db(&noise_at_rms_dbfs(96_000, -55.0, 7));
+        assert!(
+            (-10.0..=-3.0).contains(&change),
+            "expected a partial reduction, got {change:.2} dB"
+        );
+    }
 
     #[test]
     fn apply_spectral_gate_output_length_matches_input() {

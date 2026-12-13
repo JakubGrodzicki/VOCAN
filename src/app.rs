@@ -39,11 +39,13 @@ pub struct AudioBatchApp {
     /// Target peak (dBFS) used as a peak-normalization fallback when EBU R128
     /// loudness measurement (standard or padded) fails.
     target_peak_dbfs: f32,
-    /// Applies a processing chain (De-esser → EQ → Compressor) before normalization.
+    /// Applies the Automixer chain before normalization: de-esser, the optional
+    /// Rust modules below, then the fixed EQ and compressor.
     automixer: bool,
     /// Module 1: custom spectral gate (FFT).
     automixer_spectral_gate: bool,
-    /// Module 3: nnnoiseless used as pseudo-dereverb.
+    /// Module 3: nnnoiseless (RNNoise) noise reduction. Named "dereverb" for
+    /// history; it is a denoiser, the alternative to the spectral gate.
     automixer_nn_dereverb: bool,
     /// Module 4: DeepFilterNet3 — proper dereverb (+ optional denoise).
     automixer_dfn3_dereverb: bool,
@@ -643,12 +645,19 @@ impl AudioBatchApp {
                         let _ = tx.send(AppMsg::Error(format!("Error {}: {}", file.display(), e)));
                     }
                     Ok(Ok(norm_result)) => {
+                        let mode = |m: Option<crate::types::LoudnormMode>| {
+                            m.map_or("mode not reported", |m| m.label())
+                        };
                         let mut msg = match norm_result {
-                            NormResult::Standard => {
-                                format!("Processed (LUFS 2-pass): {}", file.display())
+                            NormResult::Standard { mode: m } => {
+                                format!("Processed (LUFS, {}): {}", mode(m), file.display())
                             }
-                            NormResult::Padded => {
-                                format!("Processed (LUFS 2-pass + padding): {}", file.display())
+                            NormResult::Padded { mode: m } => {
+                                format!(
+                                    "Processed (LUFS, {}, measured with padding): {}",
+                                    mode(m),
+                                    file.display()
+                                )
                             }
                             NormResult::Peak { gain_db } => {
                                 format!(
@@ -659,9 +668,13 @@ impl AudioBatchApp {
                             }
                             NormResult::Skipped => {
                                 format!(
-                                    "Converted without normalization (silent/empty): {}",
+                                    "Converted without normalization (no usable loudness or \
+                                     peak measurement: silent, or over the 40 dB gain cap): {}",
                                     file.display()
                                 )
+                            }
+                            NormResult::Off => {
+                                format!("Converted (normalization off): {}", file.display())
                             }
                         };
                         if measure_ogg {
@@ -1405,8 +1418,14 @@ impl AudioBatchApp {
 
             if self.output_format == OutputFormat::Opus {
                 ui.add_space(9.0);
-                widgets::hint(ui, "Always mono, tuned for speech");
+                widgets::hint(ui, "Tuned for speech, always 48 kHz");
             }
+
+            ui.add_space(9.0);
+            widgets::hint(
+                ui,
+                "Every format is written mono; stereo sources are downmixed",
+            );
         });
 
         if self.output_format == OutputFormat::Opus {
@@ -1440,7 +1459,9 @@ impl AudioBatchApp {
         // that goes quiet when the toggle is off. Here it sits with the other
         // things VOCAN does to every file no matter what else is configured.
         //
-        // In the pipeline it still runs first, ahead of everything in Clean up.
+        // In the pipeline it runs last: behind everything in Clean up (the
+        // threshold trim, in front of the normalization), or behind the
+        // normalization (Silero VAD, which listens to the normalized take).
         let trim_w = label_col(
             ui,
             &["Silence below", "Keep"],
@@ -1644,8 +1665,9 @@ impl AudioBatchApp {
                     .on_hover_text(
                         "Higher = safer, touches less material.\n\
                          50% is a good starting point.\n\
-                         The threshold sits below the detected noise floor\n\
-                         by a margin derived from this setting.",
+                         The threshold sits above the detected noise floor,\n\
+                         by 10 dB at 0% down to 4 dB at 100%, so the room\n\
+                         tone in pauses is turned down and the voice is not.",
                     );
 
                     ui.add_space(9.0);
@@ -1664,8 +1686,8 @@ impl AudioBatchApp {
                         ui.add_space(10.0);
                         widgets::notice(
                             ui,
-                            "MAX (-32 dB) is aggressive \u{2014} can sound like a hard gate on \
-                             RMS-detected material below an already-conservative threshold.",
+                            "MAX (-32 dB) is aggressive \u{2014} pauses come out close to \
+                             silent, which can sound like a hard gate.",
                         );
                     }
                 }
@@ -1723,12 +1745,9 @@ impl AudioBatchApp {
                 ui.add_space(6.0);
                 ui.add(
                     egui::Label::new(
-                        RichText::new(
-                            "De-esser \u{b7} fixed EQ and compressor with make-up gain.\n\
-                             Stereo sources are downmixed to mono.",
-                        )
-                        .size(11.5)
-                        .color(theme::TXT3),
+                        RichText::new("De-esser \u{b7} fixed EQ and compressor with make-up gain.")
+                            .size(11.5)
+                            .color(theme::TXT3),
                     )
                     .wrap(true),
                 );

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use crate::proc::output_supervised;
-use crate::types::LoudnormStats;
+use crate::types::{LoudnormMode, LoudnormStats};
 
 std::thread_local! {
     /// How many ffmpeg invocations this thread has built.
@@ -237,8 +237,13 @@ pub fn get_duration(input: &Path, ffmpeg: &Path) -> Option<f32> {
 /// "Missing JSON in FFmpeg output" -- a description of our parser, not of the
 /// problem. FFmpeg prints the actual reason last, after the banner and the
 /// stream dump, so the tail is the part worth keeping.
+///
+/// `loudnorm` prints its JSON summary when the filter graph is torn down, which
+/// is *after* the reason a run failed. Left in, that ~350-character block would
+/// fill most of the tail and push the reason out of it, so it is dropped first.
 pub(crate) fn ffmpeg_failed(stage: &str, stderr: &str) -> anyhow::Error {
     const MAX_TAIL_CHARS: usize = 600;
+    let stderr = without_loudnorm_report(stderr);
     let trimmed = stderr.trim_end();
     let tail = match trimmed.char_indices().nth_back(MAX_TAIL_CHARS - 1) {
         Some((start, _)) => format!("...{}", &trimmed[start..]),
@@ -249,6 +254,28 @@ pub(crate) fn ffmpeg_failed(stage: &str, stderr: &str) -> anyhow::Error {
     } else {
         anyhow!("FFmpeg failed during {stage}: {tail}")
     }
+}
+
+/// `stderr` without the last `loudnorm` JSON summary (and the
+/// `[Parsed_loudnorm_N @ ...]` line that introduces it), if it has one.
+fn without_loudnorm_report(stderr: &str) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    let Some(key) = stderr.rfind("\"input_i\"") else {
+        return Cow::Borrowed(stderr);
+    };
+    let (Some(open), Some(close_rel)) = (stderr[..key].rfind('{'), stderr[key..].find('}')) else {
+        return Cow::Borrowed(stderr);
+    };
+    let close = key + close_rel + 1;
+    // The header is the line right in front of the brace.
+    let before = stderr[..open].trim_end();
+    let header_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let start = if before[header_start..].contains("loudnorm") {
+        header_start
+    } else {
+        open
+    };
+    Cow::Owned(format!("{}{}", &stderr[..start], &stderr[close..]))
 }
 
 /// Measures the integrated loudness (LUFS-I) for folder overview analysis.
@@ -400,6 +427,16 @@ pub fn apply_loudnorm_pass2(
 ///
 /// Split out of [`apply_loudnorm_pass2`] so the same string can be handed to a
 /// speech-detection pass, which has to hear exactly what the encode will.
+///
+/// `linear=true` is a request, not a guarantee. `loudnorm` keeps linear mode
+/// only when the measured loudness range is within the `LRA=1.0` target and the
+/// true peak leaves room; otherwise it normalizes dynamically (a 3 s gain rider
+/// with a true-peak limiter, run at 192 kHz internally). With `LRA=1.0` that is
+/// the usual outcome for speech of 3 s or more, and it is deliberate: the low
+/// loudness range it leaves helps the heavily compressed formats VOCAN writes.
+/// Files under 3 s get one constant gain either way. `print_format=json` makes
+/// the filter report which mode it used; [`extract_normalization_type`] reads it
+/// back from the encode's stderr for the log.
 pub fn loudnorm_pass2_filter(
     target_lufs: f32,
     stats: &LoudnormStats,
@@ -408,7 +445,7 @@ pub fn loudnorm_pass2_filter(
     let loudnorm = format!(
         "loudnorm=I={lufs}:TP=-1.5:LRA=1.0:\
          measured_I={mi}:measured_LRA={mlra}:measured_TP={mtp}:\
-         measured_thresh={mt}:offset={off}:linear=true",
+         measured_thresh={mt}:offset={off}:linear=true:print_format=json",
         lufs = target_lufs,
         mi = stats.input_i,
         mlra = stats.input_lra,
@@ -436,6 +473,19 @@ pub fn extract_loudnorm_stats(stderr: &str) -> Result<LoudnormStats> {
     let json_str = &stderr[start_idx..=end_idx];
     let stats: LoudnormStats = serde_json::from_str(json_str)?;
     Ok(stats)
+}
+
+/// The `normalization_type` the last `loudnorm` summary in `stderr` reports, if
+/// there is one.
+pub fn extract_normalization_type(stderr: &str) -> Option<LoudnormMode> {
+    const KEY: &str = "\"normalization_type\"";
+    let rest = &stderr[stderr.rfind(KEY)? + KEY.len()..];
+    let value = rest.split('"').nth(1)?;
+    match value {
+        "linear" => Some(LoudnormMode::Linear),
+        "dynamic" => Some(LoudnormMode::Dynamic),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -472,6 +522,34 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=  42x
         assert_eq!(stats.input_lra, "5.00");
         assert_eq!(stats.input_thresh, "-33.50");
         assert_eq!(stats.target_offset, "0.50");
+    }
+
+    #[test]
+    fn extract_normalization_type_reads_the_reported_mode() {
+        assert_eq!(
+            extract_normalization_type(SAMPLE_STDERR),
+            Some(LoudnormMode::Dynamic)
+        );
+        let linear = SAMPLE_STDERR.replace("\"dynamic\"", "\"linear\"");
+        assert_eq!(
+            extract_normalization_type(&linear),
+            Some(LoudnormMode::Linear)
+        );
+        assert_eq!(extract_normalization_type("no summary here"), None);
+    }
+
+    #[test]
+    fn ffmpeg_failed_drops_the_loudnorm_summary_that_follows_the_reason() {
+        // The reason sits before the summary, which loudnorm prints on teardown.
+        let stderr = format!(
+            "{}\nError while filtering: Invalid argument\n{}",
+            "x".repeat(5000),
+            SAMPLE_STDERR
+        );
+        let err = ffmpeg_failed("conversion", &stderr).to_string();
+        assert!(err.contains("Error while filtering"), "got: {err}");
+        assert!(!err.contains("input_i"), "got: {err}");
+        assert!(!err.contains("Parsed_loudnorm"), "got: {err}");
     }
 
     #[test]

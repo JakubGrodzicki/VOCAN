@@ -156,20 +156,48 @@ pub struct LoudnormStats {
     pub target_offset: String,
 }
 
+/// How FFmpeg's `loudnorm` actually normalized a file, as it reports it in the
+/// `normalization_type` field of its JSON summary.
+///
+/// VOCAN asks for `linear=true`, but `loudnorm` only honours that when the
+/// measured loudness range already fits the `LRA=1.0` target (and the true peak
+/// leaves room). Speech of three seconds or more almost never does, so those
+/// files are normalized in **dynamic** mode: a slow gain rider over 3 s windows
+/// with a true-peak limiter, which is what lowers their loudness range. Shorter
+/// files are normalized with one constant gain and report `linear`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum LoudnormMode {
+    Linear,
+    Dynamic,
+}
+
+impl LoudnormMode {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::Dynamic => "dynamic",
+        }
+    }
+}
+
 /// Describes the normalization method used for a file -- used for logging.
 #[derive(Debug, PartialEq)]
 pub enum NormResult {
-    /// Standard 2-pass EBU R128 (files >= 3s).
-    Standard,
-    /// 2-pass EBU R128 with silence padding (files < 3s, or files >= 3s whose
-    /// standard pass returned -inf/invalid).
-    Padded,
+    /// EBU R128 `loudnorm`, pass-1 measured on the file itself (files >= 3s).
+    /// `mode` is what `loudnorm` reported for the encode; `None` when its
+    /// summary could not be read.
+    Standard { mode: Option<LoudnormMode> },
+    /// EBU R128 `loudnorm`, pass-1 measured on a silence-padded copy (files < 3s,
+    /// or files >= 3s whose standard pass returned -inf/invalid).
+    Padded { mode: Option<LoudnormMode> },
     /// Peak normalization fallback, used only when EBU R128 measurement
     /// (standard or padded) failed to produce a valid loudness value.
     Peak { gain_db: f32 },
-    /// Conversion without normalization (extreme fallback -- silent or empty signal,
-    /// or peak gain would exceed the 40dB safety cap).
+    /// Normalization was requested but nothing usable could be measured: the
+    /// signal is silent or empty, or peak gain would exceed the 40 dB safety cap.
     Skipped,
+    /// Normalization is switched off in the options.
+    Off,
 }
 
 pub enum AppMsg {
@@ -208,7 +236,7 @@ pub enum OutputFormat {
     Mp3,
     /// OGG Vorbis -- lossy, good quality at low bitrates.
     Ogg,
-    /// Opus -- lossy, the smallest files for speech. Always mono, always 48 kHz.
+    /// Opus -- lossy, the smallest files for speech. Always 48 kHz.
     Opus,
 }
 
@@ -242,20 +270,14 @@ impl OutputFormat {
         matches!(self, Self::Mp3 | Self::Ogg | Self::Opus)
     }
 
-    /// Returns `true` if the encoder is always fed a single channel.
-    ///
-    /// At 16-32 kbps a stereo stream splits the bit budget between two
-    /// channels, which audibly hurts speech.
-    pub fn forces_mono(&self) -> bool {
-        matches!(self, Self::Opus)
-    }
-
     /// Bitrates (kbps) offered in the UI for this format; empty for formats
     /// without a bitrate setting.
     ///
     /// MP3 starts at 32: 36 is not an MP3 bitrate, and LAME quietly wrote
     /// 32 kbps files for it. OGG stops at 128: libvorbis refuses mono above
     /// 240 kbps even at 44.1/48 kHz, so 256 and 320 never encoded at all.
+    /// (Every output is mono, so the mono limits are the ones that apply; below
+    /// 32 kHz they are lower still, see `ogg_constant_max_kbps`.)
     pub fn bitrate_options(&self) -> &'static [u32] {
         match self {
             Self::Mp3 => &[32, 48, 64, 128, 256, 320],
@@ -618,17 +640,6 @@ mod tests {
         assert!(OutputFormat::Opus.is_low_bitrate(24));
         assert!(!OutputFormat::Opus.is_low_bitrate(32));
         assert!(!OutputFormat::Flac.is_low_bitrate(1));
-    }
-
-    #[test]
-    fn only_opus_forces_mono() {
-        for &format in OutputFormat::all() {
-            assert_eq!(
-                format.forces_mono(),
-                format == OutputFormat::Opus,
-                "{format:?}"
-            );
-        }
     }
 
     #[test]

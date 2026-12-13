@@ -46,6 +46,47 @@ fn apply_dereverb_dfn3_produces_finite_output_of_same_length() {
     assert!(out.iter().all(|s| s.is_finite()), "output contains NaN/Inf");
 }
 
+/// With `-D` the CLI drops the model's delay (~30 ms) from the start of its
+/// output without padding the end, so a bare take came back short and its last
+/// ~30-40 ms were filled with the dry signal. The input is now padded with
+/// silence, so at full mix the end of the take must be the model's output too.
+#[test]
+#[ignore]
+fn apply_dereverb_dfn3_processes_the_end_of_the_take() {
+    let Some((ffmpeg, dfn_bin)) = deep_filter_and_ffmpeg() else {
+        eprintln!("SKIP: deep-filter or ffmpeg not found (set VOCAN_DEEPFILTER)");
+        return;
+    };
+    use vocan::audio_effects::{apply_dereverb_dfn3, DereverbParams};
+
+    // Broadband noise, which DeepFilterNet attenuates, so wet != dry.
+    let mut state = 0x2545_f491_u32;
+    let samples: Vec<f32> = (0..48_000)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state as f32 / u32::MAX as f32 - 0.5) * 0.2
+        })
+        .collect();
+    let params = DereverbParams {
+        mix: 1.0,
+        ..DereverbParams::default()
+    };
+    let out = apply_dereverb_dfn3(&samples, &params, &dfn_bin, &ffmpeg).expect("deep-filter ok");
+    assert_eq!(out.len(), samples.len());
+
+    // The last 40 ms: none of it may be the untouched dry input.
+    let tail = samples.len() - 1_920;
+    let untouched = (tail..samples.len())
+        .filter(|&i| out[i] == samples[i])
+        .count();
+    assert!(
+        untouched < 10,
+        "{untouched} of the last 1920 samples came back dry"
+    );
+}
+
 #[test]
 #[ignore]
 fn apply_dereverb_dfn3_mix_zero_is_close_to_dry_signal() {

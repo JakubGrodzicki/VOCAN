@@ -544,6 +544,29 @@ fn add_format_args(cmd: &mut std::process::Command, opts: &ProcessingOptions) {
     } else if format.needs_bitrate() {
         cmd.args(["-b:a", &format!("{}k", opts.bitrate_kbps)]);
     }
+    if opts.strip_metadata || format == OutputFormat::Opus {
+        add_strip_metadata_args(cmd);
+    }
+}
+
+/// Drops the input's tags and chapters, and with bitexact muxing the FFmpeg
+/// version the muxer and encoder would write themselves. The audio is the same
+/// either way.
+///
+/// The encoder's bare name can stay behind in MP3 and OGG: a Vorbis file has to
+/// name its encoder, and MP3's LAME header also holds the encoder delay that
+/// players need.
+fn add_strip_metadata_args(cmd: &mut std::process::Command) {
+    cmd.args([
+        "-map_metadata",
+        "-1",
+        "-map_chapters",
+        "-1",
+        "-fflags",
+        "+bitexact",
+        "-flags:a",
+        "+bitexact",
+    ]);
 }
 
 /// Vorbis VBR at a quality level: no rate management at all, so pauses cost
@@ -729,7 +752,8 @@ const MONO_DOWNMIX_FILTER: &str = "aformat=channel_layouts=mono";
 /// - `-ac 1`: safety net; the mono conversion itself is in the filter prefix.
 /// - `-ar 48000`: libopus rejects anything but 8/12/16/24/48 kHz, and the
 ///   pipeline has already appended `-ar <source rate>` (the last `-ar` wins).
-/// - no metadata and bitexact muxing: drops input tags and the Lavf version.
+///
+/// The metadata is always dropped as well, see [`add_strip_metadata_args`].
 fn add_opus_args(cmd: &mut std::process::Command, bitrate_kbps: u32) {
     let low_rate = bitrate_kbps <= OPUS_VOIP_MAX_KBPS;
     cmd.args(["-b:a", &format!("{}k", bitrate_kbps)]);
@@ -746,14 +770,6 @@ fn add_opus_args(cmd: &mut std::process::Command, bitrate_kbps: u32) {
         cmd.args(["-frame_duration", "60"]);
     }
     cmd.args(["-ac", "1", "-ar", "48000"]);
-    cmd.args([
-        "-map_metadata",
-        "-1",
-        "-fflags",
-        "+bitexact",
-        "-flags:a",
-        "+bitexact",
-    ]);
 }
 
 /// The scratch name the encoder writes to before the result is committed.
@@ -1697,6 +1713,29 @@ mod tests {
 
     fn has_pair(args: &[String], key: &str, value: &str) -> bool {
         args.windows(2).any(|w| w[0] == key && w[1] == value)
+    }
+
+    #[test]
+    fn metadata_is_stripped_on_request_and_always_for_opus() {
+        for &format in OutputFormat::all() {
+            for strip_metadata in [false, true] {
+                let mut cmd = Command::new("ffmpeg");
+                add_format_args(
+                    &mut cmd,
+                    &ProcessingOptions {
+                        output_format: format,
+                        strip_metadata,
+                        ..Default::default()
+                    },
+                );
+                let a = args_of(&cmd);
+                let expected = usize::from(strip_metadata || format == OutputFormat::Opus);
+                for flag in ["-map_metadata", "-map_chapters", "-fflags", "-flags:a"] {
+                    let count = a.iter().filter(|x| *x == flag).count();
+                    assert_eq!(count, expected, "{format:?} {flag}: {a:?}");
+                }
+            }
+        }
     }
 
     #[test]

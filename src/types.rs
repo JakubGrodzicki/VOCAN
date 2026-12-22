@@ -491,6 +491,9 @@ pub struct ProcessingOptions {
     pub ogg_mode: OggMode,
     /// Vorbis `-q:a` level for [`OggMode::Variable`]. Ignored otherwise.
     pub ogg_quality: u8,
+    /// Writes the file without the source's tags and chapters and without
+    /// FFmpeg's version. Opus files are always written that way.
+    pub strip_metadata: bool,
     /// Decodes every written file and compares it with the signal that went
     /// into the encoder. Costs one ffmpeg process per file and only ever
     /// reports; it never fails or removes a file. See `crate::verify`.
@@ -538,6 +541,7 @@ impl Default for ProcessingOptions {
             bitrate_kbps: 128,
             ogg_mode: OggMode::Variable,
             ogg_quality: OggMode::DEFAULT_QUALITY,
+            strip_metadata: false,
             verify_output: false,
             log: None,
         }

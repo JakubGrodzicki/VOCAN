@@ -115,6 +115,12 @@ VOCAN can write these formats:
 
 Every format is written mono. VOCAN downmixes a stereo source by averaging its channels, before the loudness measurement, so normalization corrects the level of the downmix. A recording with the voice on one channel only comes out 6 dB quieter after the downmix. Normalization restores that; without normalization, the file stays quieter.
 
+### Remove metadata (optional)
+
+Select the **Remove metadata** checkbox, under the output format, to write files without tags (title, artist, comments), chapters and the FFmpeg version. The sound does not change, and the source files are not touched. MP3 and OGG files can still name their encoder. Opus files are always written without metadata.
+
+With the Automixer on, the source's tags and chapters are never copied to the output. The option then only removes the FFmpeg version.
+
 ### Verify output (optional)
 
 VOCAN can check each file after writing it. Select the **Verify output** checkbox, under the output format. VOCAN decodes the file and compares it with the signal that went into the encoder, after trimming, filters and normalization, so only the conversion itself is judged. The log gives the numbers for every file, and a `[WARNING]` line when something is wrong:
@@ -274,7 +280,8 @@ Do these steps to process a folder of audio files:
    - **Keep**: how much of the original silence stays at each end. Tight (0 ms), Short (0.25 s), Medium (0.5 s), or Long (1 s).
    - **Detect speech with Silero VAD**: instead of a volume threshold, find the speech with a model. VOCAN keeps 150 ms before the first sound leading into the speech and 150 ms after the last speech, with fades at the edges, and does not trim or fade a file with no speech. This mode replaces **Silence below** and **Keep**. **Fade in** and **Fade out** set the length of each fade (100, 75, 50, 25 or 5 ms; default 75 ms). It is disabled, with a hint, when the model file is missing. Run the setup script again to download it.
    To filter every file, select **High pass** or **Low pass** in the same section and set the cutoff.
-   To check every written file, select **Verify output** under the output format.
+   To write files without tags, select **Remove metadata** under the output format.
+   To check every written file, select **Verify output** in the same place.
 7. To enable the Automixer, select the **Automixer** checkbox. Then set the Automixer options:
    - **Dereverb** (DeepFilterNet3): this step runs before the expander, the noise-reduction step and the EQ step. You can set the mix level (0–100%). You can also enable the **Post-filter (aggressive)** option — this applies more aggressive noise suppression in the noisiest parts of the signal. Use post-filter for outdoor or field recordings; leave it off for clean studio recordings to preserve naturalness.
    - **Downward expander**: this option estimates the noise floor from the signal before the dereverb step, and turns down what stays at that level — the room tone in the pauses — by a bounded amount. Set the **Safety margin** slider, from 0% to 100%. It sets how far above the noise floor the threshold sits: 10 dB at 0%, 4 dB at 100%. Higher is safer and touches less material. Select a **Reduction** profile: Safe, Recommended, Hard, or Max. Each profile sets how far the pauses are turned down. Hard and Max are more aggressive and can sound less natural. The log shows the room level and the threshold for every file, or why the expander was left out.

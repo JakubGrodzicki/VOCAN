@@ -100,6 +100,8 @@ pub struct AudioBatchApp {
     ogg_quality: u8,
     /// Compare every written file with what went into its encoder.
     verify_output: bool,
+    /// Write files without tags, chapters and FFmpeg's version.
+    strip_metadata: bool,
     /// Files checked and files flagged in the current run.
     verify_tally: (usize, usize),
     is_processing: bool,
@@ -371,6 +373,7 @@ impl AudioBatchApp {
             ogg_mode: OggMode::Variable,
             ogg_quality: OggMode::DEFAULT_QUALITY,
             verify_output: false,
+            strip_metadata: false,
             verify_tally: (0, 0),
             is_processing: false,
             is_analyzing: false,
@@ -790,6 +793,7 @@ impl AudioBatchApp {
             bitrate_kbps: self.bitrate_kbps,
             ogg_mode: self.ogg_mode,
             ogg_quality: self.ogg_quality,
+            strip_metadata: self.strip_metadata,
             verify_output: self.verify_output,
             log: Some(self.sender.clone()),
         }
@@ -1461,6 +1465,24 @@ impl AudioBatchApp {
                 ui,
                 "Every format is written mono; stereo sources are downmixed",
             );
+
+            ui.add_space(11.0);
+            if self.output_format == OutputFormat::Opus {
+                // Always on for Opus. Shown on a copy, so that the choice made
+                // for the other formats is still there when switching back.
+                let mut always = true;
+                ui.add_enabled_ui(false, |ui| {
+                    widgets::check(ui, &mut always, "Remove metadata");
+                });
+                indented_hint(ui, "Opus files are always written without metadata.");
+            } else {
+                widgets::check(ui, &mut self.strip_metadata, "Remove metadata");
+                indented_hint(
+                    ui,
+                    "Writes files without tags (title, artist, comments), chapters and the \
+                     FFmpeg version. Does not change the sound or the source files.",
+                );
+            }
 
             ui.add_space(11.0);
             widgets::check(ui, &mut self.verify_output, "Verify output");
@@ -2713,6 +2735,7 @@ mod tests {
             bitrate_kbps,
             ogg_mode,
             ogg_quality,
+            strip_metadata,
             verify_output,
             log: _, // wired to the live UI channel, deliberately None by default
         } = test_app().processing_options();
@@ -2748,6 +2771,7 @@ mod tests {
         assert_eq!(ogg_quality, d.ogg_quality);
         assert_eq!(high_pass_hz, d.high_pass_hz);
         assert_eq!(low_pass_hz, d.low_pass_hz);
+        assert_eq!(strip_metadata, d.strip_metadata);
         assert_eq!(verify_output, d.verify_output);
         assert!(ProcessingOptions::default().log.is_none());
     }

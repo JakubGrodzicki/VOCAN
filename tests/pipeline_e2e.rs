@@ -1471,6 +1471,63 @@ fn a_good_encode_passes_verification_in_every_format() {
 
 #[test]
 #[ignore]
+fn remove_metadata_drops_the_source_tags_in_every_format() {
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    const TAG: &str = "VOCAN-TEST-TITLE";
+    let dir = tempfile::tempdir().unwrap();
+    let input_base = dir.path().join("in");
+    std::fs::create_dir_all(&input_base).unwrap();
+    let plain = dir.path().join("plain.wav");
+    write_sine_wav(&plain, 3.0, 44100, 440.0, 0.25);
+    let input = input_base.join("take.wav");
+    let tagged = std::process::Command::new(ffmpeg_path())
+        .args(["-v", "error", "-i"])
+        .arg(&plain)
+        .args(["-c", "copy", "-metadata", &format!("title={TAG}")])
+        .arg(&input)
+        .status()
+        .unwrap();
+    assert!(tagged.success());
+
+    let contains =
+        |bytes: &[u8], text: &str| bytes.windows(text.len()).any(|w| w == text.as_bytes());
+    for &format in OutputFormat::all() {
+        if !ffmpeg_has_encoder(format.ffmpeg_codec()) {
+            eprintln!("SKIP {format:?}: no encoder");
+            continue;
+        }
+        for strip_metadata in [false, true] {
+            let output_base = dir.path().join(format!("{format:?}-{strip_metadata}"));
+            let opts = ProcessingOptions {
+                strip_metadata,
+                output_format: format,
+                bitrate_kbps: format.default_bitrate(),
+                ..base_opts()
+            };
+            process_single_file(&input, &input_base, &output_base, &opts, &ffmpeg_path())
+                .unwrap_or_else(|e| panic!("{format:?}: {e}"));
+            let out = output_base.join("take").with_extension(format.extension());
+            let bytes = std::fs::read(out).unwrap();
+            let stripped = strip_metadata || format == OutputFormat::Opus;
+            assert_eq!(
+                contains(&bytes, TAG),
+                !stripped,
+                "{format:?} {strip_metadata}"
+            );
+            if stripped {
+                // The version, as in "Lavf61.9.107".
+                for version in ["Lavf6", "Lavf5", "Lavf7", "Lavf8"] {
+                    assert!(!contains(&bytes, version), "{format:?}: {version}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore]
 fn verification_catches_damaged_files() {
     if skip_if_no_ffmpeg() {
         return;

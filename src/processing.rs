@@ -25,6 +25,11 @@ fn deesser_only_filter() -> String {
     "deesser=i=0.4:m=0.5:f=0.5:s=o".to_string()
 }
 
+/// Headroom for everything [`post_deesser_filters`] can add to a quiet signal:
+/// 12 dB of compressor makeup, 1.7 dB of EQ, and a few dB for peaks that the
+/// high-pass filters reshape.
+const POST_FILTER_GAIN_MARGIN_DB: f32 = 18.0;
+
 /// Returns filters after the de-esser: HPF, EQ, compressor (no de-esser).
 fn post_deesser_filters() -> String {
     // These filters read the scratch WAV, which hound labels as front left when
@@ -40,6 +45,7 @@ fn post_deesser_filters() -> String {
     let hpf = "highpass=f=40:poles=2:width_type=q:width=1.0,highpass=f=40:poles=1";
     let eq_310 = "equalizer=f=310:width_type=q:width=0.339:g=-2.5";
     let eq_2970 = "equalizer=f=2970:width_type=q:width=0.271:g=1.7";
+    // `makeup` is a linear factor, not decibels: 4 is +12 dB.
     let comp = "acompressor=threshold=0.251:ratio=4:attack=5:release=80:makeup=4";
 
     format!("{},{},{},{},{}", mono, hpf, eq_310, eq_2970, comp)
@@ -628,6 +634,49 @@ fn partial_path(output: &Path) -> std::path::PathBuf {
     output.with_file_name(name)
 }
 
+/// Whether a successful FFmpeg run encoded no audio, read from its stderr so
+/// that it costs no process.
+///
+/// FFmpeg says so itself ("Output file is empty"), but not for every codec:
+/// FLAC writes a closing packet even for an empty stream, and that silences the
+/// warning. The summary still shows it, as no audio bytes and an end time of
+/// zero. A real file of a few milliseconds looks the same, so the summary only
+/// counts after a level trim, which never leaves less than its 50 ms window.
+fn nothing_encoded(stderr: &str, level_trimmed: bool) -> bool {
+    if stderr.contains("Output file is empty") {
+        return true;
+    }
+    let no_bytes = stderr.contains("audio:0KiB") || stderr.contains("audio:0kB");
+    // The last progress line is the final one. "N/A" and a negative time both
+    // mean that no packet was timed.
+    let ends_at_zero = stderr.rsplit_once("time=").is_some_and(|(_, rest)| {
+        let time = rest.split_whitespace().next().unwrap_or("");
+        time.starts_with('-') || !time.contains(|c: char| ('1'..='9').contains(&c))
+    });
+    level_trimmed && no_bytes && ends_at_zero
+}
+
+/// The error for a file the level-based trim would leave, or has left, empty.
+/// `peak_db` is the loudest sample, where it is known.
+fn trimmed_to_nothing(threshold: SilenceThreshold, peak_db: Option<f32>) -> anyhow::Error {
+    let loudest = match peak_db {
+        Some(db) if db.is_finite() => format!(" Its loudest moment is {db:.1} dB."),
+        Some(_) => " Its loudest moment is digital silence.".to_owned(),
+        None => String::new(),
+    };
+    anyhow!(
+        "nothing in this file stays above the Trim silence threshold ({:.0} dB) long enough \
+         to count as sound, so trimming would leave an empty file.{loudest} Lower the \
+         threshold, or check the take.",
+        threshold.db()
+    )
+}
+
+/// The threshold of the level-based trim, or `None` when that trim is not used.
+fn level_trim(opts: &ProcessingOptions) -> Option<SilenceThreshold> {
+    (opts.trim_silence && !opts.trim_silence_vad).then_some(opts.trim_silence_threshold)
+}
+
 /// Runs the final encoding pass, publishing its result only if it completed.
 ///
 /// FFmpeg writes straight to the path it is given, so an interrupted run leaves
@@ -640,7 +689,16 @@ fn partial_path(output: &Path) -> std::path::PathBuf {
 /// So: encode to a sibling scratch name and rename on success. Rename within one
 /// directory is atomic on both Windows and POSIX, and `std::fs::rename` replaces
 /// an existing destination on both.
-fn run_encode(cmd: &mut Command, output: &Path) -> Result<()> {
+///
+/// An encode that produced no audio is a failure too. FFmpeg exits with 0 for
+/// it, and the file it leaves behind is valid and empty. `level_trim` is the
+/// threshold of the level-based trim if one was in the chain: it is the usual
+/// reason nothing is left, and the error names it.
+fn run_encode(
+    cmd: &mut Command,
+    output: &Path,
+    level_trim: Option<SilenceThreshold>,
+) -> Result<()> {
     let partial = partial_path(output);
     cmd.arg(&partial);
 
@@ -662,6 +720,14 @@ fn run_encode(cmd: &mut Command, output: &Path) -> Result<()> {
             "conversion",
             &String::from_utf8_lossy(&final_output.stderr),
         ));
+    }
+    let stderr = String::from_utf8_lossy(&final_output.stderr);
+    if nothing_encoded(&stderr, level_trim.is_some()) {
+        cleanup();
+        return Err(match level_trim {
+            Some(threshold) => trimmed_to_nothing(threshold, None),
+            None => anyhow!("the file came out with no audio at all"),
+        });
     }
 
     std::fs::rename(&partial, output).map_err(|e| {
@@ -953,45 +1019,29 @@ fn process_with_rust_dsp(
         }
     }
 
-    // The trim runs in step 6, downstream of this buffer, so a take that is
-    // entirely below the threshold would be cut down to nothing there -- and a
-    // valid, empty audio file at the destination looks exactly like a
-    // successful conversion until somebody plays it. The buffer is still in
-    // memory and already hot, so one more O(n) pass over it costs nothing next
-    // to the DSP that just ran, and it is the last point at which we can see
-    // the signal at all.
+    // The trim runs in step 6, downstream of this buffer, and a take entirely
+    // below the threshold would be cut down to nothing there. `run_encode`
+    // reports that whenever it happens; this check catches the clear cases
+    // before the measurement and encoding passes are spent on them, and can
+    // still say how loud the take was.
     //
     // The check is deliberately one-sided. `post_deesser_filters()` sits
-    // between this buffer and the trim and can only make a low-level signal
-    // louder -- `acompressor` makeup is +4 dB, the 2970 Hz band +1.7 dB -- so the
-    // margin below covers all of it and then some.
-    // Being wrong in the other direction would reject a file that had a
-    // perfectly good take in it, which is far worse than writing an empty one.
+    // between this buffer and the trim and makes a low-level signal louder, so
+    // the margin below has to cover all of that gain. Too small a margin rejects
+    // a file that had a perfectly good take in it; too large a one only leaves
+    // the file to `run_encode`.
     //
     // Threshold trim only. Silero VAD never empties a file: when it finds no
     // speech it leaves the file alone, so there is nothing to guard against.
-    if let Some(threshold) =
-        (opts.trim_silence && !opts.trim_silence_vad).then(|| opts.trim_silence_threshold.db())
-    {
-        /// Headroom for everything `post_deesser_filters()` can add.
-        const POST_FILTER_GAIN_MARGIN_DB: f32 = 8.0;
-
+    if let Some(threshold) = level_trim(opts) {
         let peak = processed.iter().fold(0.0f32, |m, s| m.max(s.abs()));
         let peak_db = if peak > 0.0 {
             20.0 * peak.log10()
         } else {
             f32::NEG_INFINITY
         };
-        if peak_db + POST_FILTER_GAIN_MARGIN_DB < threshold {
-            return Err(anyhow!(
-                "nothing in this file reaches the Trim silence threshold ({:.0} dB),                  so trimming would leave an empty file. Its loudest moment is {}.                  Lower the threshold, or check the take.",
-                threshold,
-                if peak_db.is_finite() {
-                    format!("{peak_db:.1} dB")
-                } else {
-                    "digital silence".to_string()
-                }
-            ));
+        if peak_db + POST_FILTER_GAIN_MARGIN_DB < threshold.db() {
+            return Err(trimmed_to_nothing(threshold, Some(peak_db)));
         }
     }
 
@@ -1117,7 +1167,7 @@ fn process_with_rust_dsp(
     };
 
     add_format_args(&mut cmd, opts);
-    run_encode(&mut cmd, output)?;
+    run_encode(&mut cmd, output, level_trim(opts))?;
 
     Ok(norm_result)
 }
@@ -1253,7 +1303,7 @@ pub fn process_single_file(
     };
 
     add_format_args(&mut cmd, opts);
-    run_encode(&mut cmd, &output)?;
+    run_encode(&mut cmd, &output, level_trim(opts))?;
 
     Ok(norm_result)
 }
@@ -1651,6 +1701,31 @@ mod tests {
                 assert!(!chain.chars().any(char::is_whitespace), "{chain}");
             }
         }
+    }
+
+    #[test]
+    fn an_empty_encode_is_recognized_from_what_ffmpeg_prints() {
+        let warned = "[out#0/wav] video:0KiB audio:0KiB\n[out#0/wav] Output file is empty, \
+                      nothing was encoded\nsize=0KiB time=N/A bitrate=N/A";
+        // FLAC: no warning, only the summary.
+        let flac = "[out#0/flac] video:0KiB audio:0KiB\nsize=8KiB time=00:00:00.00 speed=0x";
+        let old = "size=0kB time=-577014:32:22.77\nvideo:0kB audio:0kB subtitle:0kB";
+        for s in [warned, flac, old] {
+            assert!(nothing_encoded(s, true), "{s}");
+        }
+        // Without the trim a zero end time can be a real file of a few
+        // milliseconds; the warning cannot.
+        assert!(nothing_encoded(warned, false));
+        assert!(!nothing_encoded(flac, false));
+
+        // 50 ms of Vorbis rounds down to 0 KiB and is still audio.
+        let short = "video:0KiB audio:0KiB\nsize=4KiB time=00:00:00.05 bitrate=585";
+        assert!(!nothing_encoded(short, true));
+        // Progress starts at zero; only the last line counts.
+        let long =
+            "size=0KiB time=00:00:00.00\rvideo:0KiB audio:94KiB\nsize=94KiB time=00:00:10.00";
+        assert!(!nothing_encoded(long, true));
+        assert!(!nothing_encoded("", true));
     }
 
     #[test]

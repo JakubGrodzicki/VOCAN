@@ -731,6 +731,80 @@ fn trim_silence_reports_a_fully_silent_file_instead_of_writing_an_empty_one() {
     );
 }
 
+#[test]
+#[ignore]
+fn a_take_too_quiet_for_the_threshold_is_an_error_in_every_format() {
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    // A sine peaking 1 dB over the threshold has its RMS 2 dB under it, so the
+    // trim removes all of it.
+    let dir = tempfile::tempdir().unwrap();
+    let input_base = dir.path().join("in");
+    let output_base = dir.path().join("out");
+    std::fs::create_dir_all(&input_base).unwrap();
+    let input_path = input_base.join("quiet.wav");
+    common::write_sine_wav(&input_path, 2.0, 48000, 440.0, 10f32.powf(-44.0 / 20.0));
+
+    for &format in OutputFormat::all() {
+        for target_lufs in [None, Some(-16.0)] {
+            let opts = ProcessingOptions {
+                target_lufs,
+                output_format: format,
+                ..trim_only_opts()
+            };
+            let err = process_single_file(
+                &input_path,
+                &input_base,
+                &output_base,
+                &opts,
+                &ffmpeg_path(),
+            )
+            .expect_err("an empty result must be an error");
+            let msg = err.to_string();
+            assert!(
+                msg.contains("Trim silence threshold"),
+                "{format:?}/{target_lufs:?}: {msg}"
+            );
+            assert_eq!(
+                std::fs::read_dir(&output_base).unwrap().count(),
+                0,
+                "{format:?}/{target_lufs:?}: nothing may be left behind"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn the_automixer_guard_neither_passes_an_empty_file_nor_rejects_a_good_one() {
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    // Clean up adds about 12 dB before the trim. At -52.5 dB peak a 440 Hz tone
+    // still ends up under -45 dB RMS; a 3 kHz tone at -55 dB ends up over it.
+    let dir = tempfile::tempdir().unwrap();
+    let input_base = dir.path().join("in");
+    let output_base = dir.path().join("out");
+    std::fs::create_dir_all(&input_base).unwrap();
+    let opts = ProcessingOptions {
+        automixer: true,
+        ..trim_only_opts()
+    };
+    let go = |name: &str, freq: f32, peak_db: f32| {
+        let input = input_base.join(name);
+        common::write_sine_wav(&input, 2.0, 48000, freq, 10f32.powf(peak_db / 20.0));
+        process_single_file(&input, &input_base, &output_base, &opts, &ffmpeg_path())
+    };
+
+    go("empty.wav", 440.0, -52.5).expect_err("nothing survives the trim");
+    assert!(!output_base.join("empty.wav").exists());
+
+    go("good.wav", 3000.0, -55.0).expect("this one survives the trim");
+    let secs = common::wav_secs(&output_base.join("good.wav"));
+    assert!((secs - 2.0).abs() < 0.1, "kept {secs} s");
+}
+
 /// Writes a 16-bit stereo WAV whose two channels carry the same sine
 /// (a "dual-mono" file, which is what most stereo voice recordings are).
 fn write_dual_mono_wav(path: &Path, secs: f32, sample_rate: u32, freq: f32, amp: f32) {

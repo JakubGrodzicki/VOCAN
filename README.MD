@@ -54,7 +54,7 @@ Keep is a **ceiling, not a target**. VOCAN keeps up to this much of the silence 
 
 **Cost.** The threshold trim launches no extra processes. VOCAN adds the filter to a chain that FFmpeg was going to run anyway, so a trimmed run launches exactly as many processes and reads each file exactly as many times as an untrimmed one. The optional speech detection described below launches one extra FFmpeg process per file, and a second one for a file that is very quiet.
 
-If nothing in a file reaches the threshold, nothing would survive the trim. With the Automixer on, VOCAN reports the file as an error and writes no output for it, rather than publishing an empty audio file that looks like a successful conversion. Without the Automixer, VOCAN cannot see the signal in memory and so cannot make that check without spending another FFmpeg process on every file in the batch; such a file is written out empty.
+If nothing in a file stays above the threshold, nothing survives the trim. VOCAN then reports the file as an error and writes no output for it, rather than publishing an empty audio file that looks like a successful conversion. This can happen to a quiet take that does contain speech: the threshold is compared with the short-term (RMS) level, which sits well below the peaks you see on a waveform. If it does, pick a lower preset or use Silero VAD.
 
 #### Detect speech with Silero VAD (optional)
 
@@ -302,7 +302,7 @@ VOCAN runs the Rust chain at the **source sample rate**. Two steps are the excep
    - A 2-pole high-pass filter and a 1-pole high-pass filter, both at 70 Hz.
    - Five parametric EQ bands, at 90, 175, 360, 1350, and 4246 Hz.
    - A high shelf at 8 kHz.
-   - A compressor. The threshold is about −12 dBFS. The ratio is 4:1. The attack time is 5 ms. The release time is 80 ms. The makeup gain is 4 dB.
+   - A compressor. The threshold is about −12 dBFS. The ratio is 4:1. The attack time is 5 ms. The release time is 80 ms. The makeup gain is about 12 dB (FFmpeg `makeup=4`, a linear factor).
    - The **silence trim**, if it is on. It comes last in this chain, so the threshold judges the signal after every cleaning step has finished with it. See "Silence trimming" below.
 8. **Normalization**: VOCAN uses the two-pass linear EBU R128 method, with padding for short files, or peak normalization. See "Loudness normalization fallback" below. VOCAN measures the pass-1 stats on the processed temporary WAV file. This method keeps the pass-1 measurement and the pass-2 normalization on the same signal.
 9. **Encoding**: VOCAN writes the file in the format that you selected. VOCAN restores the original sample rate (Opus is always 48 kHz mono).

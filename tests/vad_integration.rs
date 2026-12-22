@@ -615,3 +615,42 @@ fn speech_detection_costs_exactly_one_extra_ffmpeg_process() {
     };
     assert_eq!(spawns(vad_opts()), spawns(threshold) + 1);
 }
+
+#[test]
+#[ignore]
+fn a_stream_that_starts_late_keeps_its_ending() {
+    if skip_if_no_vad() || skip_if_no_vad_fixture() {
+        return;
+    }
+    // Speech close to both ends of the file: nothing to cut, only fades. In the
+    // .mka the audio starts one second after the video, and the fade-out used to
+    // be timed from the container's zero, which muted the last second.
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("take.wav");
+    make_take(&wav, 2.0, 0.1, 0.1, 1);
+    let mka = dir.path().join("late.mka");
+    let built = std::process::Command::new(common::ffmpeg_path())
+        .args(["-v", "error", "-f", "lavfi", "-t", "3"])
+        .args(["-i", "color=s=64x64:r=10", "-itsoffset", "1", "-i"])
+        .arg(&wav)
+        .args(["-map", "0:v", "-map", "1:a"])
+        .args(["-c:v", "mpeg4", "-c:a", "pcm_f32le"])
+        .arg(&mka)
+        .status()
+        .unwrap();
+    assert!(built.success());
+
+    let (reference, _) = run(&wav, vad_opts());
+    let reference = read_wav_samples_f32(&reference);
+    let (late, _) = run(&mka, vad_opts());
+    let late = read_wav_samples_f32(&late);
+
+    assert_eq!(late.len(), reference.len());
+    let second = reference.len() - 16_000;
+    let (want, got) = (rms(&reference[second..]), rms(&late[second..]));
+    assert!(want > 0.001, "the reference ending is silent: {want}");
+    assert!(
+        (got / want - 1.0).abs() < 0.02,
+        "ending {got}, wanted {want}"
+    );
+}

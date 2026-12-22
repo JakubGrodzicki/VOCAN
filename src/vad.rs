@@ -331,8 +331,10 @@ const EPS: f64 = 0.001;
 ///
 /// A leading `asetpts=PTS-STARTPTS` makes the first decoded sample time zero
 /// whatever offset the container carries, which is the time base the VAD
-/// decode used. The trailing one restarts the clock after the cut so that
-/// `afade`'s `st` and everything downstream count from zero.
+/// decode used. It is there for a plan with nothing but fades too: on a stream
+/// that starts a second late, an unshifted fade-out ends a second early and
+/// mutes everything behind it. The trailing one restarts the clock after the cut
+/// so that `afade`'s `st` and everything downstream count from zero.
 ///
 /// One literal chain with no whitespace: it is passed as a single `-af`
 /// argument, and `processing::tests::trim_chain_is_a_single_ffmpeg_argument`
@@ -353,7 +355,6 @@ pub fn trim_filter(plan: &TrimPlan, total_secs: f64) -> Option<String> {
             }
             atrim.push_str(&format!("end={:.3}", plan.end));
         }
-        parts.push("asetpts=PTS-STARTPTS".to_string());
         parts.push(atrim);
         parts.push("asetpts=PTS-STARTPTS".to_string());
     }
@@ -370,7 +371,7 @@ pub fn trim_filter(plan: &TrimPlan, total_secs: f64) -> Option<String> {
         ));
     }
 
-    (!parts.is_empty()).then(|| parts.join(","))
+    (!parts.is_empty()).then(|| format!("asetpts=PTS-STARTPTS,{}", parts.join(",")))
 }
 
 // ---------------------------------------------------------------------------
@@ -1098,6 +1099,21 @@ mod tests {
         let f = trim_filter(&plan, 10.0).unwrap();
         assert!(!f.contains("t=in"), "{f}");
         assert!(f.contains("t=out"), "{f}");
+    }
+
+    #[test]
+    fn a_fade_without_a_cut_still_resets_the_clock() {
+        let plan = plan_trim(
+            SpeechSpan {
+                start: 0.1,
+                end: 9.9,
+            },
+            10.0,
+        );
+        assert_eq!(
+            trim_filter(&plan, 10.0).unwrap(),
+            "asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.075,afade=t=out:st=9.925:d=0.075"
+        );
     }
 
     #[test]

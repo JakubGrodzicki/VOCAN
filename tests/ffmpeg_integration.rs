@@ -198,12 +198,17 @@ fn norm_result_matches_decision_table_at_boundary_durations() {
         )
         .unwrap_or_else(|e| panic!("processing failed for duration={duration}: {e}"));
 
-        let actual = match result {
-            NormResult::Standard => "Standard",
-            NormResult::Padded => "Padded",
-            NormResult::Peak { .. } => "Peak",
-            NormResult::Skipped => "Skipped",
+        let (actual, mode) = match result {
+            NormResult::Standard { mode } => ("Standard", mode),
+            NormResult::Padded { mode } => ("Padded", mode),
+            NormResult::Peak { .. } => ("Peak", None),
+            NormResult::Skipped => ("Skipped", None),
+            NormResult::Off => ("Off", None),
         };
         assert_eq!(actual, *expected, "duration={duration}");
+        // Both loudnorm branches must report the mode loudnorm actually used.
+        if matches!(actual, "Standard" | "Padded") {
+            assert!(mode.is_some(), "duration={duration}: mode not reported");
+        }
     }
 }

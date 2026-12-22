@@ -1102,12 +1102,185 @@ fn opus_from_a_stereo_44khz_source_is_48khz_mono_and_on_target() {
                 "automixer={automixer}: loudness {lufs} LUFS is off the {target} target"
             );
         }
-        // The Automixer's compressor makeup lands a pure tone on 0 dBFS even in a
-        // PCM file when nothing normalizes it, so the peak is only checked when
-        // there is a target.
-        if target_lufs.is_some() {
-            let peak = measure_peak_dbfs(&out, &ffmpeg_path(), None).expect("peak");
-            assert!(peak < 0.0, "automixer={automixer}: peak {peak} dBFS clips");
+        // Checked with and without a target. The compressor's makeup used to be
+        // `makeup=4`, which FFmpeg reads as a factor (+12 dB), and it put this
+        // tone on 0 dBFS whenever nothing normalized it afterwards.
+        let peak = measure_peak_dbfs(&out, &ffmpeg_path(), None).expect("peak");
+        assert!(peak < 0.0, "automixer={automixer}: peak {peak} dBFS clips");
+    }
+}
+
+/// Every format is written mono, in both pipelines. VOCAN is for dubbing takes;
+/// a stereo source (here dual-mono, as most stereo voice recordings are) is
+/// downmixed in the measured filter prefix.
+#[test]
+#[ignore]
+fn every_format_is_written_mono_from_a_stereo_source() {
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    for &format in OutputFormat::all() {
+        if !ffmpeg_has_encoder(format.ffmpeg_codec()) {
+            continue;
         }
+        for automixer in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let input_base = dir.path().join("in");
+            let output_base = dir.path().join("out");
+            std::fs::create_dir_all(&input_base).unwrap();
+            let input_path = input_base.join("tone.wav");
+            write_dual_mono_wav(&input_path, 4.0, 48000, 440.0, 0.3);
+
+            let mut opts = base_opts();
+            opts.output_format = format;
+            opts.bitrate_kbps = format.default_bitrate();
+            opts.automixer = automixer;
+            opts.target_lufs = None;
+            process_single_file(
+                &input_path,
+                &input_base,
+                &output_base,
+                &opts,
+                &ffmpeg_path(),
+            )
+            .unwrap_or_else(|e| panic!("{format:?} automixer={automixer}: {e}"));
+
+            let out = output_base.join(format!("tone.{}", format.extension()));
+            let line = audio_stream_line(&out);
+            assert!(
+                line.contains("mono"),
+                "{format:?} automixer={automixer}: {line}"
+            );
+        }
+    }
+}
+
+/// OGG Constant 36 kbps from a 48 kHz stereo source. libvorbis's minimum for
+/// stereo at 44.1/48 kHz is 45 kbps, so before the forced downmix this failed
+/// without the Automixer, which keeps the source's channels.
+#[test]
+#[ignore]
+fn ogg_constant_36_kbps_encodes_from_a_stereo_source() {
+    use vocan::types::OggMode;
+
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    if !ffmpeg_has_encoder("libvorbis") {
+        eprintln!("SKIP: ffmpeg has no 'libvorbis' encoder in this environment");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input_base = dir.path().join("in");
+    let output_base = dir.path().join("out");
+    std::fs::create_dir_all(&input_base).unwrap();
+    let input_path = input_base.join("tone.wav");
+    write_dual_mono_wav(&input_path, 3.0, 48000, 440.0, 0.3);
+
+    let mut opts = base_opts();
+    opts.output_format = OutputFormat::Ogg;
+    opts.ogg_mode = OggMode::Constant;
+    opts.bitrate_kbps = 36;
+    opts.automixer = false;
+    process_single_file(
+        &input_path,
+        &input_base,
+        &output_base,
+        &opts,
+        &ffmpeg_path(),
+    )
+    .expect("36 kbps Constant must encode once the source is downmixed");
+}
+
+/// OGG Constant 128 kbps from a 16 kHz source: libvorbis allows at most about
+/// 100 kbps for mono there. The file fails, and the error says what to pick,
+/// instead of FFmpeg's bare "error while opening encoder".
+#[test]
+#[ignore]
+fn ogg_constant_over_the_libvorbis_limit_fails_with_a_readable_error() {
+    use vocan::types::OggMode;
+
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    if !ffmpeg_has_encoder("libvorbis") {
+        eprintln!("SKIP: ffmpeg has no 'libvorbis' encoder in this environment");
+        return;
+    }
+    for (automixer, target_lufs) in [(false, None), (false, Some(-16.0)), (true, None)] {
+        let dir = tempfile::tempdir().unwrap();
+        let input_base = dir.path().join("in");
+        let output_base = dir.path().join("out");
+        std::fs::create_dir_all(&input_base).unwrap();
+        let input_path = input_base.join("tone.wav");
+        write_dual_mono_wav(&input_path, 3.0, 16000, 440.0, 0.3);
+
+        let mut opts = base_opts();
+        opts.output_format = OutputFormat::Ogg;
+        opts.ogg_mode = OggMode::Constant;
+        opts.bitrate_kbps = 128;
+        opts.automixer = automixer;
+        opts.target_lufs = target_lufs;
+        let err = process_single_file(
+            &input_path,
+            &input_base,
+            &output_base,
+            &opts,
+            &ffmpeg_path(),
+        )
+        .expect_err("libvorbis refuses 128 kbps mono at 16 kHz")
+        .to_string();
+        assert!(
+            err.contains("16000 Hz") && err.contains("100 kbps"),
+            "automixer={automixer} target={target_lufs:?}: {err}"
+        );
+        assert!(
+            !output_base.join("tone.ogg").exists(),
+            "nothing should have been written"
+        );
+    }
+}
+
+/// libvorbis has no constant bitrate above 50 kHz at all. A 96 kHz studio
+/// source with OGG Constant fails with a message that says so, in both
+/// pipelines (the Automixer restores the source rate at the encode).
+#[test]
+#[ignore]
+fn ogg_constant_from_a_96khz_source_fails_with_a_readable_error() {
+    use vocan::types::OggMode;
+
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    if !ffmpeg_has_encoder("libvorbis") {
+        eprintln!("SKIP: ffmpeg has no 'libvorbis' encoder in this environment");
+        return;
+    }
+    for automixer in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let input_base = dir.path().join("in");
+        let output_base = dir.path().join("out");
+        std::fs::create_dir_all(&input_base).unwrap();
+        let input_path = input_base.join("tone.wav");
+        write_dual_mono_wav(&input_path, 2.0, 96000, 440.0, 0.3);
+
+        let mut opts = base_opts();
+        opts.output_format = OutputFormat::Ogg;
+        opts.ogg_mode = OggMode::Constant;
+        opts.bitrate_kbps = 64;
+        opts.automixer = automixer;
+        let err = process_single_file(
+            &input_path,
+            &input_base,
+            &output_base,
+            &opts,
+            &ffmpeg_path(),
+        )
+        .expect_err("libvorbis has no CBR at 96 kHz")
+        .to_string();
+        assert!(
+            err.contains("96000 Hz") && err.contains("Variable"),
+            "automixer={automixer}: {err}"
+        );
     }
 }

@@ -1309,3 +1309,194 @@ fn ogg_constant_from_a_96khz_source_fails_with_a_readable_error() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// High and low pass
+// ---------------------------------------------------------------------------
+
+/// Runs one 48 kHz tone through the pipeline and returns its gain in dB,
+/// without the first second, which holds the filters' settling time.
+fn tone_gain_db(freq: f32, opts: ProcessingOptions) -> f32 {
+    let dir = tempfile::tempdir().unwrap();
+    let (input_base, output_base) = (dir.path().join("in"), dir.path().join("out"));
+    std::fs::create_dir_all(&input_base).unwrap();
+    let input = input_base.join("tone.wav");
+    write_sine_wav(&input, 3.0, 48000, freq, 0.25);
+    process_single_file(&input, &input_base, &output_base, &opts, &ffmpeg_path()).unwrap();
+    let before = read_wav_samples_f32(&input);
+    let after = read_wav_samples_f32(&output_base.join("tone.wav"));
+    20.0 * (common::rms(&after[48000..]) / common::rms(&before[48000..])).log10()
+}
+
+#[test]
+#[ignore]
+fn the_high_and_low_pass_cut_where_the_sliders_say() {
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    let filtered = || ProcessingOptions {
+        high_pass_hz: Some(80.0),
+        low_pass_hz: Some(16_000.0),
+        output_format: OutputFormat::Pcm24Wav,
+        ..Default::default()
+    };
+    // -3 dB at both cutoffs, 18 dB per octave below the high pass, and the
+    // voice left alone.
+    for (freq, expected, tolerance) in [
+        (40.0, -18.1, 0.5),
+        (80.0, -3.0, 0.2),
+        (300.0, 0.0, 0.1),
+        (1000.0, 0.0, 0.1),
+        (8000.0, 0.0, 0.1),
+        (16_000.0, -3.0, 0.2),
+    ] {
+        let gain = tone_gain_db(freq, filtered());
+        assert!(
+            (gain - expected).abs() < tolerance,
+            "{freq} Hz: {gain:+.2} dB, expected {expected:+.1}"
+        );
+    }
+    // Off means off.
+    let off = ProcessingOptions::default();
+    assert!(tone_gain_db(40.0, off).abs() < 0.01);
+}
+
+#[test]
+#[ignore]
+fn a_lower_high_pass_lets_through_what_the_automixers_own_would_cut() {
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    let gain = |high_pass_hz| {
+        tone_gain_db(
+            30.0,
+            ProcessingOptions {
+                automixer: true,
+                automixer_adaptive_eq: false,
+                high_pass_hz,
+                output_format: OutputFormat::Pcm24Wav,
+                ..Default::default()
+            },
+        )
+    };
+    let (own, set) = (gain(None), gain(Some(10.0)));
+    assert!(
+        set > own + 3.0,
+        "own {own:+.1} dB, set to 10 Hz {set:+.1} dB"
+    );
+}
+
+#[test]
+#[ignore]
+fn a_low_pass_above_what_the_file_can_hold_changes_nothing() {
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (input_base, output_base) = (dir.path().join("in"), dir.path().join("out"));
+    std::fs::create_dir_all(&input_base).unwrap();
+    for sample_rate in [8_000, 22_050, 32_000] {
+        let input = input_base.join(format!("{sample_rate}.wav"));
+        write_sine_wav(&input, 1.0, sample_rate, 1000.0, 0.5);
+        let opts = ProcessingOptions {
+            low_pass_hz: Some(16_000.0),
+            output_format: OutputFormat::Pcm24Wav,
+            ..Default::default()
+        };
+        process_single_file(&input, &input_base, &output_base, &opts, &ffmpeg_path()).unwrap();
+        let before = read_wav_samples_f32(&input);
+        let after = read_wav_samples_f32(&output_base.join(format!("{sample_rate}.wav")));
+        assert_eq!(before.len(), after.len());
+        let worst = before
+            .iter()
+            .zip(&after)
+            .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(worst < 1e-4, "{sample_rate} Hz: off by {worst}");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Verify output
+// ---------------------------------------------------------------------------
+
+/// Processes `input` with verification on and returns its (line, flagged).
+fn verified(input: &Path, base: &Path, mut opts: ProcessingOptions) -> (String, bool) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    opts.verify_output = true;
+    opts.log = Some(tx);
+    process_single_file(input, base, &base.join("out"), &opts, &ffmpeg_path()).unwrap();
+    let mut found: Vec<_> = rx
+        .try_iter()
+        .filter_map(|m| match m {
+            vocan::types::AppMsg::Verified { line, flagged } => Some((line, flagged)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "one report per file");
+    found.pop().unwrap()
+}
+
+#[test]
+#[ignore]
+fn a_good_encode_passes_verification_in_every_format() {
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("take.wav");
+    // Everything that makes the output differ from the source is on: the check
+    // has to see past all of it to the codec.
+    write_take_with_pause_wav(&input, 1.0, 1.0, 0.5, 1.0, 44100, 440.0, 0.4);
+    for &format in OutputFormat::all() {
+        if !ffmpeg_has_encoder(format.ffmpeg_codec()) {
+            eprintln!("SKIP {format:?}: no encoder");
+            continue;
+        }
+        for automixer in [false, true] {
+            let opts = ProcessingOptions {
+                automixer,
+                trim_silence: true,
+                high_pass_hz: Some(60.0),
+                low_pass_hz: Some(18_000.0),
+                output_format: format,
+                bitrate_kbps: format.default_bitrate(),
+                ..base_opts()
+            };
+            let (line, flagged) = verified(&input, dir.path(), opts);
+            println!("{format:?} automixer={automixer}: {line}");
+            assert!(!flagged, "{format:?} automixer={automixer}: {line}");
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn verification_catches_damaged_files() {
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("a.wav");
+    let other = dir.path().join("b.wav");
+    write_sine_wav(&source, 3.0, 48000, 440.0, 0.25);
+    write_sine_wav(&other, 3.0, 48000, 3000.0, 0.25);
+    let check = |file: &Path| {
+        vocan::verify::measure(&source, None, file, &ffmpeg_path())
+            .map(|m| m.problems(OutputFormat::Pcm16Wav))
+    };
+
+    assert!(check(&source).unwrap().is_empty());
+    // The same level and length, but not the same take.
+    let problems = check(&other).unwrap().join("; ");
+    assert!(problems.contains("content"), "{problems}");
+
+    let bytes = std::fs::read(&source).unwrap();
+    let cut = dir.path().join("cut.wav");
+    std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+    let problems = check(&cut).unwrap().join("; ");
+    assert!(problems.contains("long instead of"), "{problems}");
+
+    let junk = dir.path().join("junk.wav");
+    std::fs::write(&junk, b"not audio at all").unwrap();
+    assert!(check(&junk).is_err());
+}

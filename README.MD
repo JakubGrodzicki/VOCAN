@@ -71,13 +71,22 @@ In this mode, VOCAN does this to each file:
 1. It finds where the last speech ends and where the first speech starts, then moves that start back to the first sound leading into it. When in doubt it keeps audio, so a breath or a click just before the line stays in.
 2. It keeps 150 ms before that first sound and 150 ms after the last speech.
 3. It drops everything outside that span.
-4. It fades in and out over 75 ms at the two edges. The fades sit inside the 150 ms margins and never touch the speech.
+4. It fades in and out at the two edges. You choose the length of each with **Fade in** and **Fade out**: 100, 75, 50, 25 or 5 ms. The default is 75 ms. Both follow an S-curve (half a sine wave), which starts and ends flat. The fades sit inside the 150 ms margins and never touch the speech.
 
 Pauses inside the line stay, the same as with the threshold trim. If VOCAN finds no speech in a file, it does not trim or fade it.
 
 The **Silence below** and **Keep** settings do not apply in this mode. The threshold trim is not used. The mode works with the Automixer on and with the Automixer off.
 
 The mode needs the model file `silero_vad.onnx`, which the setup scripts download. If the file is missing, the checkbox is disabled and a hint tells you to run the setup script again. It also costs one extra FFmpeg process per file (two for a very quiet file). See "Silero VAD speech detection" in Technical Details.
+
+### High pass and low pass (optional)
+
+Two filters in the **Files** section. Like the trim, they apply to every file, with the Automixer on or off, and launch no extra process.
+
+- **High pass**: 1 to 80 Hz, 18 dB per octave. It removes rumble under the voice. With the Automixer on, it **replaces** that chain's fixed 40 Hz high pass, so a cutoff below 40 Hz lets more rumble through than the Automixer does on its own.
+- **Low pass**: 16 to 20 kHz, 12 dB per octave. This is a gentle roll-off, not a wall: set to 16 kHz, it turns 20 kHz down by about 13 dB in a 48 kHz file. It changes nothing in a file whose sample rate does not reach that high.
+
+The level at the cutoff itself is −3 dB. Both filters run before the silence trim and before the loudness measurement.
 
 ### Automixer chain (optional)
 
@@ -90,7 +99,7 @@ The Automixer applies these processes, in this order:
    - The spectral gate. This is a Rust module, based on the FFT.
    - `nnnoiseless`. This method is based on RNNoise.
 5. Adaptive EQ (optional, on by default). VOCAN measures each take against an average speech spectrum in four wide bands and moves each band part of the way towards it, by at most 1.5 dB. The gains are fixed for the whole file.
-6. Post-processing with FFmpeg. It always runs: a 40 Hz high-pass filter, two wide EQ bands (−2.5 dB at 310 Hz, +1.7 dB at 2970 Hz), and a compressor with 4 dB of makeup gain.
+6. Post-processing with FFmpeg. It always runs: a 40 Hz high-pass filter, two wide EQ bands (−2.5 dB at 310 Hz, +1.7 dB at 2970 Hz), and a compressor with 4 dB of makeup gain. A **High pass** set in the **Files** section takes the place of the 40 Hz one, and a **Low pass** runs behind the compressor.
 
 ### Output formats
 
@@ -105,6 +114,22 @@ VOCAN can write these formats:
 - Opus. You can set the bitrate, from 16 to 256 kbps. This format gives the smallest files for speech. VOCAN always writes Opus at 48 kHz, strips the metadata, and tunes the encoder for speech. Not every player, game engine or platform can play Opus, so check that the medium for your audio supports it.
 
 Every format is written mono. VOCAN downmixes a stereo source by averaging its channels, before the loudness measurement, so normalization corrects the level of the downmix. A recording with the voice on one channel only comes out 6 dB quieter after the downmix. Normalization restores that; without normalization, the file stays quieter.
+
+### Verify output (optional)
+
+VOCAN can check each file after writing it. Select the **Verify output** checkbox, under the output format. VOCAN decodes the file and compares it with the signal that went into the encoder, after trimming, filters and normalization, so only the conversion itself is judged. The log gives the numbers for every file, and a `[WARNING]` line when something is wrong:
+
+| Check | Warns when |
+| --- | --- |
+| Decoding | The file cannot be decoded. |
+| Length | It is more than 30 ms off. ADPCM may be up to 260 ms longer, because its last block is padded. |
+| True peak | The encoder pushed it over 0 dBTP, so it can clip on playback. |
+| Level | It changed by more than 2.5 LU. MP3 comes out about 0.45 dB quieter, which is normal. Takes too short for a loudness measurement skip this check. |
+| Content | The signal-to-distortion ratio (SDR) is below 0 dB: this is not the same signal. |
+
+A warning never deletes or changes the file. The check costs one extra FFmpeg process per file.
+
+**It does not tell you whether a low bitrate sounds good.** The limits are wide enough for every format VOCAN offers, so they find faulty files and not poor quality. Do not compare formats by their SDR either: good lossy codecs change the waveform in ways the ear does not notice. Listen to low-bitrate files.
 
 ### Analysis mode
 
@@ -247,7 +272,9 @@ Do these steps to process a folder of audio files:
 6. To cut the silence off the start and the end of every take, select the **Trim silence** checkbox. This option sits in the **Files** section, with the other settings that apply to every file. It works on its own — you do not need to enable the Automixer for it. Then set:
    - **Silence below**: what counts as silence. Safe (−60 dB), Recommended (−45 dB), Hard (−32 dB), or MAX (−21 dB). If the trim seems to do nothing, your recordings are noisier than the preset expects — move one step up.
    - **Keep**: how much of the original silence stays at each end. Tight (0 ms), Short (0.25 s), Medium (0.5 s), or Long (1 s).
-   - **Detect speech with Silero VAD**: instead of a volume threshold, find the speech with a model. VOCAN keeps 150 ms before the first sound leading into the speech and 150 ms after the last speech, with 75 ms fades at the edges, and does not trim or fade a file with no speech. This mode replaces **Silence below** and **Keep**. It is disabled, with a hint, when the model file is missing. Run the setup script again to download it.
+   - **Detect speech with Silero VAD**: instead of a volume threshold, find the speech with a model. VOCAN keeps 150 ms before the first sound leading into the speech and 150 ms after the last speech, with fades at the edges, and does not trim or fade a file with no speech. This mode replaces **Silence below** and **Keep**. **Fade in** and **Fade out** set the length of each fade (100, 75, 50, 25 or 5 ms; default 75 ms). It is disabled, with a hint, when the model file is missing. Run the setup script again to download it.
+   To filter every file, select **High pass** or **Low pass** in the same section and set the cutoff.
+   To check every written file, select **Verify output** under the output format.
 7. To enable the Automixer, select the **Automixer** checkbox. Then set the Automixer options:
    - **Dereverb** (DeepFilterNet3): this step runs before the expander, the noise-reduction step and the EQ step. You can set the mix level (0–100%). You can also enable the **Post-filter (aggressive)** option — this applies more aggressive noise suppression in the noisiest parts of the signal. Use post-filter for outdoor or field recordings; leave it off for clean studio recordings to preserve naturalness.
    - **Downward expander**: this option estimates the noise floor from the signal before the dereverb step, and turns down what stays at that level — the room tone in the pauses — by a bounded amount. Set the **Safety margin** slider, from 0% to 100%. It sets how far above the noise floor the threshold sits: 10 dB at 0%, 4 dB at 100%. Higher is safer and touches less material. Select a **Reduction** profile: Safe, Recommended, Hard, or Max. Each profile sets how far the pauses are turned down. Hard and Max are more aggressive and can sound less natural. The log shows the room level and the threshold for every file, or why the expander was left out.
@@ -365,7 +392,7 @@ This is the second mode of **Trim silence**. It replaces the threshold filter ch
 3. **Short bursts are ignored.** A speech burst shorter than 250 ms does not count. A click, a cough, or a chair creak cannot anchor the trim.
 4. **One span.** VOCAN takes the start of the first speech burst and the end of the last one. Pauses between them stay, so a breath or a dramatic pause inside a line comes through untouched.
 5. **The start moves back to the first sound.** The model is often late on the opening of a line: it can miss a sigh, a hum, or a first syllable, and a short first word falls under the 250 ms rule. So VOCAN walks back from the start of the span, over every frame that still sounds. A frame sounds when its peak is at most 40 dB under the level of the file and at least 10 dB over the noise floor in front of the speech (the 5th percentile of the per-frame peaks there). A frame within 10 dB of the level always sounds, so a take that opens on the voice keeps it. A pause of up to about 400 ms does not stop the walk, a longer one does. The end of the span is not moved. When in doubt, this errs toward keeping audio: a sound close in front of the line, such as a breath or a click, stays in for you to judge.
-6. **Margins and fades.** VOCAN keeps 150 ms before the span and 150 ms after it. It applies a 75 ms fade-in at the start and a 75 ms fade-out at the end. Both fades sit inside the margins, so they never fall on speech. If the speech starts or ends closer than 75 ms to the edge of the file, that fade is only as long as the room that is there. Speech at the very first sample gets no fade-in.
+6. **Margins and fades.** VOCAN keeps 150 ms before the span and 150 ms after it. It applies a fade-in at the start and a fade-out at the end, each 100, 75, 50, 25 or 5 ms long (75 ms by default), in the shape of an S (`afade` with `curve=hsin`). Both fades sit inside the margins, so they never fall on speech. If the speech starts or ends closer than the length of the fade to the edge of the file, that fade is only as long as the room that is there. Speech at the very first sample gets no fade-in.
 7. **No speech, no change.** If the model finds no speech, VOCAN does not trim or fade the file. Everything else you switched on, such as normalization or the Automixer, still applies. A take shorter than 250 ms counts as no speech. Stereo is mixed to mono for the detection, so a file whose channels cancel each other (opposite phase) also counts as no speech.
 8. **Final chain.** VOCAN adds `atrim` and `afade` to the FFmpeg chain that already writes the output. This works the same with the Automixer on and with the Automixer off. The rest of the audio is not changed.
 

@@ -37,6 +37,7 @@ use std::process::Stdio;
 
 use crate::ffmpeg::ffmpeg_cmd;
 use crate::proc;
+use crate::types::VadFade;
 
 /// The sample rate the model is fed at. Silero accepts 8 kHz and 16 kHz; 16 kHz
 /// is the one with the better accuracy.
@@ -146,9 +147,10 @@ fn percentile(values: &[f32], q: f64) -> f32 {
 
 /// Audio kept before the first and after the last speech.
 pub const MARGIN_SECS: f64 = 0.150;
-/// Length of the fade-in and fade-out. A fixed value, but never longer than the
-/// margin that is actually available (see [`plan_trim`]).
-pub const FADE_SECS: f64 = 0.075;
+/// Shape of both fades: half a sine wave, an S-curve that starts and ends flat.
+/// FFmpeg's default is a straight line, whose corners are abrupt on a fade this
+/// short.
+const FADE_CURVE: &str = "hsin";
 
 /// The model file. Pinned to a release tag, not `master`, and verified by hash;
 /// the installers, CI and `tests/installer_consistency.rs` all use these two
@@ -307,18 +309,23 @@ pub struct TrimPlan {
 /// file) and sizes the fades.
 ///
 /// The fades sit **inside the margins**, so they never touch detected speech: a
-/// fade is [`FADE_SECS`] long, or as long as the margin that was actually
+/// fade is as long as `fade_in` / `fade_out` asks for, or as long as the margin that was actually
 /// available when the speech starts closer than that to the edge of the file.
 /// Speech at the very first sample gets no fade-in at all, which is right --
 /// nothing was cut there, so there is nothing to soften.
-pub fn plan_trim(span: SpeechSpan, total_secs: f64) -> TrimPlan {
+pub fn plan_trim(
+    span: SpeechSpan,
+    total_secs: f64,
+    fade_in: VadFade,
+    fade_out: VadFade,
+) -> TrimPlan {
     let start = (span.start - MARGIN_SECS).max(0.0);
     let end = (span.end + MARGIN_SECS).min(total_secs);
     TrimPlan {
         start,
         end,
-        fade_in: FADE_SECS.min(span.start - start).max(0.0),
-        fade_out: FADE_SECS.min(end - span.end).max(0.0),
+        fade_in: fade_in.secs().min(span.start - start).max(0.0),
+        fade_out: fade_out.secs().min(end - span.end).max(0.0),
     }
 }
 
@@ -361,11 +368,14 @@ pub fn trim_filter(plan: &TrimPlan, total_secs: f64) -> Option<String> {
 
     let kept = plan.end - plan.start;
     if plan.fade_in > EPS {
-        parts.push(format!("afade=t=in:st=0:d={:.3}", plan.fade_in));
+        parts.push(format!(
+            "afade=t=in:st=0:d={:.3}:curve={FADE_CURVE}",
+            plan.fade_in
+        ));
     }
     if plan.fade_out > EPS {
         parts.push(format!(
-            "afade=t=out:st={:.3}:d={:.3}",
+            "afade=t=out:st={:.3}:d={:.3}:curve={FADE_CURVE}",
             (kept - plan.fade_out).max(0.0),
             plan.fade_out
         ));
@@ -982,9 +992,40 @@ mod tests {
 
     // ---- plan_trim --------------------------------------------------------
 
+    /// [`plan_trim`] with the default fades.
+    fn plan_default(span: SpeechSpan, total_secs: f64) -> TrimPlan {
+        plan_trim(span, total_secs, VadFade::default(), VadFade::default())
+    }
+
+    #[test]
+    fn each_edge_gets_the_fade_chosen_for_it() {
+        let span = SpeechSpan {
+            start: 2.0,
+            end: 5.0,
+        };
+        for &fade_in in VadFade::all() {
+            for &fade_out in VadFade::all() {
+                let plan = plan_trim(span, 10.0, fade_in, fade_out);
+                assert!(near(plan.fade_in, fade_in.secs()), "{plan:?}");
+                assert!(near(plan.fade_out, fade_out.secs()), "{plan:?}");
+                // The choice of fade does not move the cut...
+                assert!(near(plan.start, 1.85) && near(plan.end, 5.15), "{plan:?}");
+                // ...and never reaches the speech.
+                assert!(plan.start + plan.fade_in < span.start);
+                assert!(plan.end - plan.fade_out > span.end);
+            }
+        }
+        assert_eq!(
+            trim_filter(&plan_trim(span, 10.0, VadFade::Ms5, VadFade::Ms100), 10.0).unwrap(),
+            "asetpts=PTS-STARTPTS,atrim=start=1.850:end=5.150,asetpts=PTS-STARTPTS,\
+             afade=t=in:st=0:d=0.005:curve=hsin,\
+             afade=t=out:st=3.200:d=0.100:curve=hsin"
+        );
+    }
+
     #[test]
     fn plan_adds_the_margins_and_the_fades() {
-        let plan = plan_trim(
+        let plan = plan_default(
             SpeechSpan {
                 start: 2.0,
                 end: 5.0,
@@ -999,7 +1040,7 @@ mod tests {
 
     #[test]
     fn plan_clamps_to_the_file_and_shrinks_the_fade_to_the_margin() {
-        let plan = plan_trim(
+        let plan = plan_default(
             SpeechSpan {
                 start: 0.04,
                 end: 9.95,
@@ -1014,7 +1055,7 @@ mod tests {
 
     #[test]
     fn plan_gives_no_fade_where_speech_touches_the_edge() {
-        let plan = plan_trim(
+        let plan = plan_default(
             SpeechSpan {
                 start: 0.0,
                 end: 10.0,
@@ -1034,7 +1075,7 @@ mod tests {
             (0.149, 8.9, 9.0),
             (4.0, 4.5, 4.5),
         ] {
-            let plan = plan_trim(SpeechSpan { start: s, end: e }, total);
+            let plan = plan_default(SpeechSpan { start: s, end: e }, total);
             assert!(plan.start + plan.fade_in <= s + 1e-9, "{plan:?} vs {s}");
             assert!(plan.end - plan.fade_out >= e - 1e-9, "{plan:?} vs {e}");
             assert!(plan.start >= 0.0 && plan.end <= total + 1e-9);
@@ -1045,7 +1086,7 @@ mod tests {
 
     #[test]
     fn filter_for_a_cut_on_both_sides() {
-        let plan = plan_trim(
+        let plan = plan_default(
             SpeechSpan {
                 start: 2.0,
                 end: 5.0,
@@ -1055,13 +1096,14 @@ mod tests {
         assert_eq!(
             trim_filter(&plan, 10.0).unwrap(),
             "asetpts=PTS-STARTPTS,atrim=start=1.850:end=5.150,asetpts=PTS-STARTPTS,\
-             afade=t=in:st=0:d=0.075,afade=t=out:st=3.225:d=0.075"
+             afade=t=in:st=0:d=0.075:curve=hsin,\
+             afade=t=out:st=3.225:d=0.075:curve=hsin"
         );
     }
 
     #[test]
     fn filter_for_a_head_only_cut_has_no_end() {
-        let plan = plan_trim(
+        let plan = plan_default(
             SpeechSpan {
                 start: 2.0,
                 end: 9.95,
@@ -1075,7 +1117,7 @@ mod tests {
 
     #[test]
     fn filter_for_a_tail_only_cut_has_no_start() {
-        let plan = plan_trim(
+        let plan = plan_default(
             SpeechSpan {
                 start: 0.05,
                 end: 5.0,
@@ -1089,7 +1131,7 @@ mod tests {
 
     #[test]
     fn filter_skips_a_zero_length_fade() {
-        let plan = plan_trim(
+        let plan = plan_default(
             SpeechSpan {
                 start: 0.0,
                 end: 5.0,
@@ -1103,7 +1145,7 @@ mod tests {
 
     #[test]
     fn a_fade_without_a_cut_still_resets_the_clock() {
-        let plan = plan_trim(
+        let plan = plan_default(
             SpeechSpan {
                 start: 0.1,
                 end: 9.9,
@@ -1112,7 +1154,8 @@ mod tests {
         );
         assert_eq!(
             trim_filter(&plan, 10.0).unwrap(),
-            "asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.075,afade=t=out:st=9.925:d=0.075"
+            "asetpts=PTS-STARTPTS,afade=t=in:st=0:d=0.075:curve=hsin,\
+             afade=t=out:st=9.925:d=0.075:curve=hsin"
         );
     }
 
@@ -1137,7 +1180,7 @@ mod tests {
 
     #[test]
     fn filter_is_none_when_nothing_would_change() {
-        let plan = plan_trim(
+        let plan = plan_default(
             SpeechSpan {
                 start: 0.0,
                 end: 10.0,
@@ -1149,7 +1192,7 @@ mod tests {
 
     #[test]
     fn filter_is_one_line_without_whitespace() {
-        let plan = plan_trim(
+        let plan = plan_default(
             SpeechSpan {
                 start: 3.3,
                 end: 7.7,
@@ -1317,7 +1360,7 @@ mod tests {
         assert_eq!(ONSET_MAX_GAP_SECS, 0.400);
         assert_eq!(NOISE_PERCENTILE, 0.05);
         assert_eq!(MARGIN_SECS, 0.150);
-        assert_eq!(FADE_SECS, 0.075);
+        assert_eq!(VadFade::default().secs(), 0.075);
         assert_eq!(QUIET_LEVEL, 0.1); // -20 dBFS
         assert_eq!(QUIET_TARGET_LEVEL, 0.3); // about -10 dBFS
         assert_eq!(QUIET_MAX_GAIN_DB, 40.0);

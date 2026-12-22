@@ -22,10 +22,11 @@ use crate::theme;
 // `ui::card(ui, ..)`.
 use crate::types::{
     AppMsg, NormResult, OggMode, OutputFormat, ProcessingOptions, ReductionProfile, SilencePad,
-    SilenceThreshold,
+    SilenceThreshold, VadFade, HIGH_PASS_HZ, LOW_PASS_HZ,
 };
 use crate::ui as widgets;
 use crate::vad;
+use crate::verify;
 
 // ---------------------------------------------------------------------------
 // Application State
@@ -73,6 +74,15 @@ pub struct AudioBatchApp {
     /// Trim by detecting speech with Silero VAD instead of by level. Replaces
     /// the two settings above while it is on.
     trim_silence_vad: bool,
+    /// High- and low-pass filters, for every file like the trim above. The
+    /// cutoffs are in the units their sliders show.
+    high_pass: bool,
+    high_pass_hz: f32,
+    low_pass: bool,
+    low_pass_khz: f32,
+    /// Fades at the two edges of a take trimmed with Silero VAD.
+    vad_fade_in: VadFade,
+    vad_fade_out: VadFade,
     /// Whether Silero VAD can run here: the platform has an ONNX Runtime and
     /// the model file was found. Looked up once at startup; the installer is
     /// what puts the file there, and a restart is what picks it up.
@@ -88,6 +98,10 @@ pub struct AudioBatchApp {
     ogg_mode: OggMode,
     /// Vorbis quality level for OGG Variable.
     ogg_quality: u8,
+    /// Compare every written file with what went into its encoder.
+    verify_output: bool,
+    /// Files checked and files flagged in the current run.
+    verify_tally: (usize, usize),
     is_processing: bool,
     is_analyzing: bool,
     average_lufs: Option<f32>,
@@ -344,12 +358,20 @@ impl AudioBatchApp {
             trim_silence_threshold: SilenceThreshold::Recommended,
             trim_silence_pad: SilencePad::Tight,
             trim_silence_vad: false,
+            vad_fade_in: VadFade::default(),
+            vad_fade_out: VadFade::default(),
+            high_pass: false,
+            high_pass_hz: 40.0,
+            low_pass: false,
+            low_pass_khz: 20.0,
             vad_available: vad::available(),
             dfn3_available: audio_effects::dfn3_available(&ffmpeg_path),
             output_format: OutputFormat::default(),
             bitrate_kbps: 128,
             ogg_mode: OggMode::Variable,
             ogg_quality: OggMode::DEFAULT_QUALITY,
+            verify_output: false,
+            verify_tally: (0, 0),
             is_processing: false,
             is_analyzing: false,
             average_lufs: None,
@@ -757,10 +779,18 @@ impl AudioBatchApp {
             // disabled when VAD is unavailable, and this keeps it that way
             // even if the state were ever set by other means.
             trim_silence_vad: self.trim_silence_vad && self.vad_available,
+            vad_fade_in: self.vad_fade_in,
+            vad_fade_out: self.vad_fade_out,
+            // Rounded to what the field shows: a dragged slider stops anywhere.
+            high_pass_hz: self.high_pass.then(|| self.high_pass_hz.round()),
+            low_pass_hz: self
+                .low_pass
+                .then(|| (self.low_pass_khz * 10.0).round() * 100.0),
             output_format: self.output_format,
             bitrate_kbps: self.bitrate_kbps,
             ogg_mode: self.ogg_mode,
             ogg_quality: self.ogg_quality,
+            verify_output: self.verify_output,
             log: Some(self.sender.clone()),
         }
     }
@@ -779,13 +809,18 @@ impl AudioBatchApp {
                     self.current_progress = self.current_progress.max(current);
                     self.total_files = total;
                 }
-                AppMsg::Finished => {
+                AppMsg::Finished | AppMsg::Stopped => {
                     self.is_processing = false;
                     self.is_analyzing = false;
+                    let (checked, flagged) = std::mem::take(&mut self.verify_tally);
+                    if checked > 0 {
+                        self.push_log(verify::tally_line(checked, flagged));
+                    }
                 }
-                AppMsg::Stopped => {
-                    self.is_processing = false;
-                    self.is_analyzing = false;
+                AppMsg::Verified { line, flagged } => {
+                    self.verify_tally.0 += 1;
+                    self.verify_tally.1 += usize::from(flagged);
+                    self.push_log(line);
                 }
                 AppMsg::AnalysisResult(avg) => {
                     self.average_lufs = Some(avg);
@@ -1324,14 +1359,14 @@ impl AudioBatchApp {
                     },
                 );
                 let combo_w = ui.available_width();
-                egui::ComboBox::from_id_source("output_format")
-                    .width(combo_w - 8.0)
-                    .selected_text(self.output_format.label())
-                    .show_ui(ui, |ui| {
-                        for &fmt in OutputFormat::all() {
-                            ui.selectable_value(&mut self.output_format, fmt, fmt.label());
-                        }
-                    });
+                widgets::dropdown(
+                    ui,
+                    "output_format",
+                    combo_w - 8.0,
+                    &mut self.output_format,
+                    OutputFormat::all(),
+                    |f| f.label().to_owned(),
+                );
             });
 
             // A bitrate the new format does not offer (320 on Opus, 16 on MP3)
@@ -1380,14 +1415,14 @@ impl AudioBatchApp {
                         },
                     );
                     let combo_w = ui.available_width();
-                    egui::ComboBox::from_id_source("ogg_quality_combo")
-                        .width(combo_w - 8.0)
-                        .selected_text(format!("q{}", self.ogg_quality))
-                        .show_ui(ui, |ui| {
-                            for &q in OggMode::quality_options() {
-                                ui.selectable_value(&mut self.ogg_quality, q, format!("q{q}"));
-                            }
-                        });
+                    widgets::dropdown(
+                        ui,
+                        "ogg_quality_combo",
+                        combo_w - 8.0,
+                        &mut self.ogg_quality,
+                        OggMode::quality_options(),
+                        |q| format!("q{q}"),
+                    );
                 });
             } else if self.output_format.needs_bitrate() {
                 ui.add_space(10.0);
@@ -1400,14 +1435,14 @@ impl AudioBatchApp {
                         },
                     );
                     let combo_w = ui.available_width();
-                    egui::ComboBox::from_id_source("bitrate_combo")
-                        .width(combo_w - 8.0)
-                        .selected_text(format!("{} kbps", self.bitrate_kbps))
-                        .show_ui(ui, |ui| {
-                            for &b in self.output_format.bitrate_options() {
-                                ui.selectable_value(&mut self.bitrate_kbps, b, format!("{b} kbps"));
-                            }
-                        });
+                    widgets::dropdown(
+                        ui,
+                        "bitrate_combo",
+                        combo_w - 8.0,
+                        &mut self.bitrate_kbps,
+                        self.output_format.bitrate_options(),
+                        |b| format!("{b} kbps"),
+                    );
                 });
             }
 
@@ -1425,6 +1460,15 @@ impl AudioBatchApp {
             widgets::hint(
                 ui,
                 "Every format is written mono; stereo sources are downmixed",
+            );
+
+            ui.add_space(11.0);
+            widgets::check(ui, &mut self.verify_output, "Verify output");
+            indented_hint(
+                ui,
+                "Decodes each written file and compares its length, peak, level and content with \
+                 what went into the encoder. Finds faulty files, not how a low bitrate sounds: \
+                 that still needs a listen. Slower, one extra pass per file.",
             );
         });
 
@@ -1452,6 +1496,8 @@ impl AudioBatchApp {
         }
 
         ui.add_space(12.0);
+        self.ui_filters(ui);
+        ui.add_space(12.0);
 
         // The trim lives here rather than in Clean up because it is not part of
         // that chain and is not governed by that section's master switch --
@@ -1464,7 +1510,7 @@ impl AudioBatchApp {
         // normalization (Silero VAD, which listens to the normalized take).
         let trim_w = label_col(
             ui,
-            &["Silence below", "Keep"],
+            &["Silence below", "Keep", "Fade in", "Fade out"],
             egui::FontId::new(12.5, egui::FontFamily::Proportional),
         );
         widgets::card(ui, |ui| {
@@ -1490,18 +1536,14 @@ impl AudioBatchApp {
             let levels_on = !(self.trim_silence_vad && vad_ready);
             ui.add_enabled_ui(levels_on, |ui| {
                 ui.add_space(11.0);
-                let selected = self.trim_silence_threshold.label();
                 combo_row(
                     ui,
                     "Silence below",
                     trim_w,
                     "trim_threshold",
-                    selected,
-                    |ui| {
-                        for &t in SilenceThreshold::all() {
-                            ui.selectable_value(&mut self.trim_silence_threshold, t, t.label());
-                        }
-                    },
+                    &mut self.trim_silence_threshold,
+                    SilenceThreshold::all(),
+                    SilenceThreshold::label,
                 )
                 .on_hover_text(
                     "Anything whose peaks stay below this counts as silence.\n\
@@ -1522,12 +1564,15 @@ impl AudioBatchApp {
                 }
 
                 ui.add_space(11.0);
-                let selected = self.trim_silence_pad.label();
-                combo_row(ui, "Keep", trim_w, "trim_pad", selected, |ui| {
-                    for &p in SilencePad::all() {
-                        ui.selectable_value(&mut self.trim_silence_pad, p, p.label());
-                    }
-                })
+                combo_row(
+                    ui,
+                    "Keep",
+                    trim_w,
+                    "trim_pad",
+                    &mut self.trim_silence_pad,
+                    SilencePad::all(),
+                    SilencePad::label,
+                )
                 .on_hover_text(
                     "How much of the original silence to leave at each end.\n\
                  A ceiling, not a target: VOCAN keeps up to this much of the silence\n\
@@ -1573,14 +1618,83 @@ impl AudioBatchApp {
             if vad_ready {
                 indented_hint(
                     ui,
-                    "Keeps 150 ms before the first sound of the line and 150 ms after the last word, with a \
-                     75 ms fade at each end, and cuts the rest. Pauses inside the line are \
+                    "Keeps 150 ms before the first sound of the line and 150 ms after the last word, \
+                     fades inside that room, and cuts the rest. Pauses inside the line are \
                      kept. A file with no speech in it is left as it is. Costs one extra \
                      decode of each file (two for a very quiet one).",
                 );
+                // Only when speech detection is on: the level trim does not
+                // fade, so the rows would have nothing to act on.
+                if self.trim_silence_vad {
+                    for (label, id, fade) in [
+                        ("Fade in", "vad_fade_in", &mut self.vad_fade_in),
+                        ("Fade out", "vad_fade_out", &mut self.vad_fade_out),
+                    ] {
+                        ui.add_space(11.0);
+                        combo_row(ui, label, trim_w, id, fade, VadFade::all(), VadFade::label)
+                            .on_hover_text(
+                                "Length of the fade at this edge of the take.\n\
+                             It always sits inside the 150 ms kept around the speech, so it\n\
+                             never touches the voice. Where the file has less room than that,\n\
+                             the fade is shorter. 5 ms only keeps the cut from clicking.",
+                            );
+                    }
+                }
             } else {
                 ui.add_space(6.0);
                 widgets::notice(ui, &vad::unavailable_reason());
+            }
+        });
+    }
+
+    // -----------------------------------------------------------------------
+
+    /// The high- and low-pass filters. In Files for the same reason as the
+    /// trim: they apply to every file, whether or not Clean up is on.
+    fn ui_filters(&mut self, ui: &mut egui::Ui) {
+        let w = label_col(
+            ui,
+            &["Cut below (Hz)", "Cut above (kHz)"],
+            egui::FontId::new(12.5, egui::FontFamily::Proportional),
+        );
+        widgets::card(ui, |ui| {
+            widgets::check(ui, &mut self.high_pass, "High pass");
+            indented_hint(
+                ui,
+                "Removes rumble under the voice, 18 dB per octave. With Clean up on, it replaces \
+                 that chain's fixed 40 Hz high pass.",
+            );
+            if self.high_pass {
+                ui.add_space(11.0);
+                slider_row(
+                    ui,
+                    "Cut below (Hz)",
+                    w,
+                    &mut self.high_pass_hz,
+                    HIGH_PASS_HZ,
+                    0,
+                    "",
+                );
+            }
+
+            ui.add_space(14.0);
+            widgets::check(ui, &mut self.low_pass, "Low pass");
+            indented_hint(
+                ui,
+                "Rolls off the top of the spectrum gently, 12 dB per octave. Does nothing to a \
+                 file whose sample rate does not reach that high.",
+            );
+            if self.low_pass {
+                ui.add_space(11.0);
+                slider_row(
+                    ui,
+                    "Cut above (kHz)",
+                    w,
+                    &mut self.low_pass_khz,
+                    LOW_PASS_HZ.start() / 1000.0..=LOW_PASS_HZ.end() / 1000.0,
+                    1,
+                    "",
+                );
             }
         });
     }
@@ -1671,16 +1785,15 @@ impl AudioBatchApp {
                     );
 
                     ui.add_space(9.0);
-                    let selected = self.automixer_expander_reduction_profile.label();
-                    combo_row(ui, "Reduction", w, "reduction_profile", selected, |ui| {
-                        for &profile in ReductionProfile::all() {
-                            ui.selectable_value(
-                                &mut self.automixer_expander_reduction_profile,
-                                profile,
-                                profile.label(),
-                            );
-                        }
-                    });
+                    combo_row(
+                        ui,
+                        "Reduction",
+                        w,
+                        "reduction_profile",
+                        &mut self.automixer_expander_reduction_profile,
+                        ReductionProfile::all(),
+                        ReductionProfile::label,
+                    );
 
                     if self.automixer_expander_reduction_profile == ReductionProfile::Max {
                         ui.add_space(10.0);
@@ -2087,17 +2200,16 @@ fn path_row(ui: &mut egui::Ui, label: &str, label_w: f32, value: &mut String) {
 /// screen: the numbers end up in a ragged column in the middle of the card.
 /// A labelled dropdown, indented and column-aligned to match [`slider_row`].
 ///
-/// Three cards lay a `ComboBox` out this way -- the expander's reduction
-/// profile and both silence-trim presets -- and each was a dozen lines of
-/// `allocate_ui_with_layout` boilerplate wrapped around the two lines inside
-/// `show_ui` that actually differ.
-fn combo_row(
+/// The expander's reduction profile and the silence-trim presets and fades are
+/// all laid out this way.
+fn combo_row<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     label: &str,
     label_w: f32,
     id: &str,
-    selected: &str,
-    options: impl FnOnce(&mut egui::Ui),
+    value: &mut T,
+    options: &[T],
+    option_label: impl Fn(T) -> &'static str,
 ) -> egui::Response {
     ui.horizontal(|ui| {
         ui.add_space(27.0);
@@ -2109,10 +2221,9 @@ fn combo_row(
             },
         );
         let combo_w = ui.available_width();
-        egui::ComboBox::from_id_source(id)
-            .width(combo_w - 8.0)
-            .selected_text(selected)
-            .show_ui(ui, options);
+        widgets::dropdown(ui, id, combo_w - 8.0, value, options, |v| {
+            option_label(v).to_owned()
+        });
     })
     .response
 }
@@ -2173,8 +2284,15 @@ fn indented_hint_flush(ui: &mut egui::Ui, text: &str) {
 /// front of the eye without shortening or hiding anything.
 fn log_line(ui: &mut egui::Ui, text: &str) {
     let is_err = text.starts_with("[ERROR]");
+    let is_warning = text.starts_with("[WARNING]");
     let body = |ui: &mut egui::Ui| {
-        let bright = if is_err { theme::RED } else { theme::TXT2 };
+        let bright = if is_err {
+            theme::RED
+        } else if is_warning {
+            theme::AMBER_TEXT
+        } else {
+            theme::TXT2
+        };
         let dim = if is_err {
             theme::RED.gamma_multiply(0.62)
         } else {
@@ -2587,10 +2705,15 @@ mod tests {
             trim_silence_threshold,
             trim_silence_pad,
             trim_silence_vad,
+            vad_fade_in,
+            vad_fade_out,
+            high_pass_hz,
+            low_pass_hz,
             output_format,
             bitrate_kbps,
             ogg_mode,
             ogg_quality,
+            verify_output,
             log: _, // wired to the live UI channel, deliberately None by default
         } = test_app().processing_options();
 
@@ -2617,11 +2740,54 @@ mod tests {
         assert_eq!(trim_silence_threshold, d.trim_silence_threshold);
         assert_eq!(trim_silence_pad, d.trim_silence_pad);
         assert_eq!(trim_silence_vad, d.trim_silence_vad);
+        assert_eq!(vad_fade_in, d.vad_fade_in);
+        assert_eq!(vad_fade_out, d.vad_fade_out);
         assert_eq!(output_format, d.output_format);
         assert_eq!(bitrate_kbps, d.bitrate_kbps);
         assert_eq!(ogg_mode, d.ogg_mode);
         assert_eq!(ogg_quality, d.ogg_quality);
+        assert_eq!(high_pass_hz, d.high_pass_hz);
+        assert_eq!(low_pass_hz, d.low_pass_hz);
+        assert_eq!(verify_output, d.verify_output);
         assert!(ProcessingOptions::default().log.is_none());
+    }
+
+    #[test]
+    fn each_vad_fade_reaches_the_pipeline_as_chosen() {
+        let mut app = test_app();
+        app.vad_fade_in = VadFade::Ms5;
+        app.vad_fade_out = VadFade::Ms100;
+        let opts = app.processing_options();
+        assert_eq!(opts.vad_fade_in, VadFade::Ms5);
+        assert_eq!(opts.vad_fade_out, VadFade::Ms100);
+    }
+
+    #[test]
+    fn the_filter_sliders_reach_the_pipeline_in_hz_and_rounded() {
+        let mut app = test_app();
+        app.high_pass_hz = 62.4;
+        app.low_pass_khz = 16.54;
+        assert_eq!(app.processing_options().high_pass_hz, None);
+        assert_eq!(app.processing_options().low_pass_hz, None);
+
+        app.high_pass = true;
+        app.low_pass = true;
+        assert_eq!(app.processing_options().high_pass_hz, Some(62.0));
+        assert_eq!(app.processing_options().low_pass_hz, Some(16_500.0));
+    }
+
+    #[test]
+    fn verification_results_are_logged_and_summed_up_once_per_run() {
+        let mut app = test_app();
+        for flagged in [false, true] {
+            let line = "x".to_owned();
+            app.sender.send(AppMsg::Verified { line, flagged }).unwrap();
+        }
+        app.sender.send(AppMsg::Finished).unwrap();
+        app.sender.send(AppMsg::Finished).unwrap();
+        app.handle_messages();
+        assert_eq!(app.logs.len(), 3, "{:?}", app.logs);
+        assert_eq!(app.logs[2], verify::tally_line(2, 1));
     }
 
     #[test]

@@ -55,18 +55,21 @@ tests skip on a normal install.
   when the preset is high enough), the `Keep` preset leaves the advertised
   amount of silence and never invents any, a take with no dead air passes
   through unchanged, and a fully silent file is reported as an error instead
-  of being written empty.
+  of being written empty. The high and low pass are measured with tones at and
+  around their cutoffs, and the output verification has to pass a good encode
+  in every format and catch a cut, a swapped and an unreadable file.
 - `tests/spawn_budget.rs`: pins how many ffmpeg processes VOCAN launches per
   file (plain conversion 3, Automixer 4, no normalization drops the
   measurement pass only). Includes the trimming entries: the threshold trim
   costs no extra process in either pipeline, and trimming without
-  normalization still costs exactly one process. Silero VAD mode adds one
+  normalization still costs exactly one process. The high and low pass cost
+  none, the output verification exactly one. Silero VAD mode adds one
   process per file for the detection decode (see the README, "Silero VAD
   speech detection").
 - `tests/vad_integration.rs`: Silero VAD against the real model and real
   ffmpeg (ignored tests, skip when the model, the fixture or ffmpeg is
   missing). Covers detection on the speech fixture and the end-to-end trim
-  behaviour: 150 ms margins, 75 ms fades, no change when there is no speech,
+  behaviour: 150 ms margins, 75 ms default fades and each length that can be chosen, no change when there is no speech,
   with the Automixer on and off. Also covers a stereo source, speech recorded
   14 to 40 dB quieter than the fixture, with and without one loud bump in the
   lead-in (the gain-and-redecode path for quiet files),
@@ -134,3 +137,7 @@ here. Before a release, or after any GUI-adjacent change, run through:
       re-run the installer.
     - Set `VOCAN_SILERO_MODEL` to the full path of the model with the `models`
       folder removed: the checkbox must be enabled again.
+11. High pass and Low pass (Files section): tick each; the slider must appear
+    and accept typed values. Confirm nothing overlaps in a narrow window.
+12. Tick **Verify output** and process a small folder: one "verified" line per
+    file and one summary line at the end. `[WARNING]` lines are amber.

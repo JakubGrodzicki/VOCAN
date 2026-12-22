@@ -15,6 +15,7 @@ use crate::types::{
     SilenceThreshold,
 };
 use crate::vad;
+use crate::verify;
 
 // ---------------------------------------------------------------------------
 // Automixer filter chains
@@ -30,8 +31,40 @@ fn deesser_only_filter() -> String {
 /// high-pass filters reshape.
 const POST_FILTER_GAIN_MARGIN_DB: f32 = 10.0;
 
-/// Returns filters after the de-esser: HPF, EQ, compressor (no de-esser).
-fn post_deesser_filters() -> String {
+/// The high pass set in the options, if it is on.
+///
+/// A 2-pole Q=1 section and a 1-pole section at one cutoff are exactly a
+/// 3rd-order Butterworth: 18 dB/oct, -3 dB at the cutoff.
+///
+/// `r=f64` because FFmpeg otherwise filters in the format of the source, and in
+/// 16 bits the rounding of a filter this low leaves a DC offset behind.
+fn high_pass_filter(opts: &ProcessingOptions) -> Option<String> {
+    opts.high_pass_hz.map(|hz| {
+        format!(
+            "highpass=f={hz}:poles=2:width_type=q:width=1.0:r=f64,\
+             highpass=f={hz}:poles=1:r=f64"
+        )
+    })
+}
+
+/// The low pass set in the options, if it is on.
+///
+/// 2nd-order Butterworth, 12 dB/oct, and not the high pass's 3rd-order pair:
+/// this close to the Nyquist frequency the 1-pole section is no longer the
+/// shape that pair relies on, and it dulls the treble far below the cutoff
+/// (0.25 dB at 8 kHz with a 20 kHz cutoff). A source whose sample rate cannot
+/// hold the cutoff passes through unchanged.
+fn low_pass_filter(opts: &ProcessingOptions) -> Option<String> {
+    opts.low_pass_hz
+        .map(|hz| format!("lowpass=f={hz}:poles=2:width_type=q:width=0.707:r=f64"))
+}
+
+/// Returns filters after the de-esser: HPF, EQ, compressor (no de-esser), and
+/// the low pass if one is set.
+///
+/// A high pass set in the options replaces the fixed one, so that the cutoff
+/// is the one the user asked for even when it is below 40 Hz.
+fn post_deesser_filters(opts: &ProcessingOptions) -> String {
     // These filters read the scratch WAV, which hound labels as front left when
     // it has one channel. Left alone, that label reaches the output: players use
     // the left ear only, and encoders without that layout (ADPCM) go stereo. This
@@ -42,7 +75,9 @@ fn post_deesser_filters() -> String {
     // knowledge of the recording, and for a voice tool keeping the phase natural
     // comes first. A 2-pole Q=1 section and a 1-pole section at one cutoff are
     // exactly a 3rd-order Butterworth: 18 dB/oct.
-    let hpf = "highpass=f=40:poles=2:width_type=q:width=1.0,highpass=f=40:poles=1";
+    let hpf = high_pass_filter(opts).unwrap_or_else(|| {
+        "highpass=f=40:poles=2:width_type=q:width=1.0,highpass=f=40:poles=1".to_owned()
+    });
     let eq_310 = "equalizer=f=310:width_type=q:width=0.339:g=-2.5";
     let eq_2970 = "equalizer=f=2970:width_type=q:width=0.271:g=1.7";
     // `makeup` is a linear factor (1..64), not dB: 1.585 = 10^(4/20) = +4 dB.
@@ -51,7 +86,11 @@ fn post_deesser_filters() -> String {
     // leaves at -12 + 12/4 + 4 = -5 dBFS.
     let comp = "acompressor=threshold=0.251:ratio=4:attack=5:release=80:makeup=1.585";
 
-    format!("{},{},{},{},{}", mono, hpf, eq_310, eq_2970, comp)
+    let chain = format!("{},{},{},{},{}", mono, hpf, eq_310, eq_2970, comp);
+    match low_pass_filter(opts) {
+        Some(lpf) => format!("{chain},{lpf}"),
+        None => chain,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -228,7 +267,12 @@ fn vad_trim_chain(
         return Ok(None);
     };
 
-    let plan = vad::plan_trim(span, detection.total_secs);
+    let plan = vad::plan_trim(
+        span,
+        detection.total_secs,
+        opts.vad_fade_in,
+        opts.vad_fade_out,
+    );
     log(format!(
         "{name}: speech {:.2}-{:.2} s of {:.2} s, keeping {:.2}-{:.2} s",
         span.start, span.end, detection.total_secs, plan.start, plan.end
@@ -832,6 +876,62 @@ fn run_encode(
     Ok(String::from_utf8_lossy(&final_output.stderr).into_owned())
 }
 
+/// The `-af` value of a built command.
+fn filter_arg(cmd: &Command) -> Option<String> {
+    cmd.get_args()
+        .skip_while(|a| *a != "-af")
+        .nth(1)
+        .map(|a| a.to_string_lossy().into_owned())
+}
+
+/// Checks the file `encode` has just written, if the option is on, and reports
+/// to the log.
+///
+/// `encode_input` is what the encode read: the source itself, or the scratch
+/// WAV with the Automixer on. The filter chain is taken from the command that
+/// ran rather than put together again, so the two cannot differ. `source` only
+/// names the file.
+///
+/// Never an error: the file is complete and in place, and whether a warning
+/// matters is the user's call.
+fn verify_encode(
+    source: &Path,
+    encode_input: &Path,
+    encode: &Command,
+    output: &Path,
+    opts: &ProcessingOptions,
+    ffmpeg: &Path,
+) {
+    if !opts.verify_output {
+        return;
+    }
+    let result = verify::measure(encode_input, filter_arg(encode).as_deref(), output, ffmpeg);
+    let name = source.file_name().unwrap_or_default().to_string_lossy();
+    let (line, flagged) = match result {
+        Ok(m) => {
+            let problems = m.problems(opts.output_format);
+            if problems.is_empty() {
+                (format!("{name}: verified, {}", m.summary()), false)
+            } else {
+                let problems = problems.join("; ");
+                (
+                    format!("[WARNING] {name}: {problems} ({})", m.summary()),
+                    true,
+                )
+            }
+        }
+        // Stopped by the user: the check was killed, not failed.
+        Err(_) if proc::is_terminating() => return,
+        Err(e) => (
+            format!("[WARNING] {name}: the written file could not be verified: {e}"),
+            true,
+        ),
+    };
+    if let Some(tx) = &opts.log {
+        let _ = tx.send(AppMsg::Verified { line, flagged });
+    }
+}
+
 /// Reads a raw little-endian f32 stream directly into a `Vec<f32>`.
 ///
 /// Buffering the whole stream into a `Vec<u8>` and converting afterwards would
@@ -1230,8 +1330,8 @@ fn process_with_rust_dsp(
     // detected on the normalized stream and appended behind the normalization
     // below, so the measurements here see the whole, untrimmed take.
     let post_filters = match &trim {
-        Trim::Threshold(chain) => format!("{},{}", post_deesser_filters(), chain),
-        Trim::Off | Trim::Vad(_) => post_deesser_filters(),
+        Trim::Threshold(chain) => format!("{},{}", post_deesser_filters(opts), chain),
+        Trim::Off | Trim::Vad(_) => post_deesser_filters(opts),
     };
 
     // Normalization and encoding — stats measured on the PROCESSED temp WAV.
@@ -1298,6 +1398,7 @@ fn process_with_rust_dsp(
     add_format_args(&mut cmd, opts);
     let stderr = run_encode(&mut cmd, output, level_trim(opts))
         .map_err(|e| ogg_constant_refusal(opts, Some(source_sr)).unwrap_or(e))?;
+    verify_encode(input, &temp_wav_path, &cmd, output, opts, ffmpeg);
 
     Ok(with_reported_mode(norm_result, &stderr))
 }
@@ -1353,8 +1454,10 @@ pub fn process_single_file(
     let mut cmd = ffmpeg_cmd(ffmpeg);
     cmd.args(["-y", "-hide_banner", "-i"]).arg(input).arg("-vn");
 
-    // This path builds no filter chain of its own, so the trim simply *is* the
-    // prefix -- the one every measurement pass and the encode already take.
+    // This path has no clean-up chain, so the prefix -- the one every
+    // measurement pass and the encode already take -- is the downmix, the high
+    // and low pass if they are on, and the trim. The filters go in front of the
+    // trim so that rumble does not pass for sound.
     // Passing it there rather than bolting it onto the encode alone is what
     // keeps pass 1 and pass 2 looking at the same signal: measure the trimmed
     // take, normalize the trimmed take.
@@ -1374,7 +1477,8 @@ pub fn process_single_file(
     // 44.1/48 kHz). The downmix leads the prefix for the same reason as the
     // trim: every measurement and the encode must hear the mono signal. (The
     // Automixer path is mono from its first pass.)
-    let mono = Some(MONO_DOWNMIX_FILTER.to_string());
+    let filters = join_filters(high_pass_filter(opts), low_pass_filter(opts));
+    let mono = join_filters(Some(MONO_DOWNMIX_FILTER.to_string()), filters.clone());
     let prefix_owned = join_filters(
         mono.clone(),
         match &trim {
@@ -1418,12 +1522,20 @@ pub fn process_single_file(
         // thing in `-af`. Still no `-ar`: this path never resampled, so there
         // is no source rate to restore.
         //
-        // Nothing is normalized, so the model hears the file as it is.
+        // Nothing is normalized, so the model hears the file as it is, or as
+        // the high and low pass leave it.
         let cut = match &trim {
             Trim::Threshold(_) => prefix_owned.clone(),
             Trim::Vad(model) => join_filters(
                 mono.clone(),
-                vad_trim_chain(input, input, model, None, ffmpeg, opts)?,
+                vad_trim_chain(
+                    input,
+                    input,
+                    model,
+                    filters.as_ref().and(mono.as_deref()),
+                    ffmpeg,
+                    opts,
+                )?,
             ),
             Trim::Off => mono.clone(),
         };
@@ -1444,6 +1556,7 @@ pub fn process_single_file(
         let sr = ogg_constant.then(|| probe_input(input, ffmpeg).0).flatten();
         ogg_constant_refusal(opts, sr).unwrap_or(e)
     })?;
+    verify_encode(input, input, &cmd, &output, opts, ffmpeg);
 
     Ok(with_reported_mode(norm_result, &stderr))
 }
@@ -1946,9 +2059,9 @@ mod tests {
             ..Default::default()
         };
         let trim = trim_chain_for(&opts).unwrap();
-        let chain = format!("{},{}", post_deesser_filters(), trim);
+        let chain = format!("{},{}", post_deesser_filters(&opts), trim);
 
-        let post_at = chain.find(&post_deesser_filters()).unwrap();
+        let post_at = chain.find(&post_deesser_filters(&opts)).unwrap();
         let trim_at = chain.find(&trim).unwrap();
         assert!(post_at < trim_at, "the trim must come last: {chain}");
         assert!(chain.ends_with(&trim));
@@ -1982,13 +2095,46 @@ mod tests {
     #[test]
     fn the_fixed_eq_is_the_three_wide_filters_ahead_of_the_compressor() {
         assert_eq!(
-            post_deesser_filters(),
+            post_deesser_filters(&ProcessingOptions::default()),
             "pan=mono|c0=c0,\
              highpass=f=40:poles=2:width_type=q:width=1.0,highpass=f=40:poles=1,\
              equalizer=f=310:width_type=q:width=0.339:g=-2.5,\
              equalizer=f=2970:width_type=q:width=0.271:g=1.7,\
              acompressor=threshold=0.251:ratio=4:attack=5:release=80:makeup=1.585"
         );
+    }
+
+    #[test]
+    fn a_set_high_pass_replaces_the_fixed_one_and_the_low_pass_follows_the_compressor() {
+        let opts = ProcessingOptions {
+            high_pass_hz: Some(20.0),
+            low_pass_hz: Some(16_500.0),
+            ..Default::default()
+        };
+        let chain = post_deesser_filters(&opts);
+        assert!(!chain.contains("f=40"), "{chain}");
+        assert_eq!(chain.matches("highpass=f=20:").count(), 2, "{chain}");
+        assert!(chain.starts_with("pan=mono|c0=c0,highpass"), "{chain}");
+        assert!(
+            chain.ends_with("makeup=1.585,lowpass=f=16500:poles=2:width_type=q:width=0.707:r=f64"),
+            "{chain}"
+        );
+        assert!(!chain.chars().any(char::is_whitespace), "{chain}");
+    }
+
+    #[test]
+    fn the_filters_are_absent_entirely_when_they_are_off() {
+        let opts = ProcessingOptions::default();
+        assert_eq!(high_pass_filter(&opts), None);
+        assert_eq!(low_pass_filter(&opts), None);
+    }
+
+    #[test]
+    fn the_verification_reads_the_chain_back_from_the_encode() {
+        let mut cmd = Command::new("ffmpeg");
+        assert_eq!(filter_arg(&cmd), None);
+        cmd.args(["-i", "in.wav", "-af", "a,b", "-ar", "44100"]);
+        assert_eq!(filter_arg(&cmd).as_deref(), Some("a,b"));
     }
 
     #[test]

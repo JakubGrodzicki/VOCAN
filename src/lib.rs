@@ -8,3 +8,4 @@ pub mod theme;
 pub mod types;
 pub mod ui;
 pub mod vad;
+pub mod verify;

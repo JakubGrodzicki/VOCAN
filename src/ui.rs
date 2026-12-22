@@ -18,6 +18,138 @@ use eframe::egui::{
 use crate::theme;
 
 // ---------------------------------------------------------------------------
+// Dropdown
+// ---------------------------------------------------------------------------
+
+/// Where a dropdown's list goes: its top edge and its height.
+///
+/// Under the button if the whole list fits there, else above it if it fits
+/// there, else on the roomier side, cut to the room there is (the list
+/// scrolls).
+fn place_list(button: Rect, area: Rect, wanted: f32) -> (f32, f32) {
+    let below = (area.bottom() - button.bottom()).max(0.0);
+    let above = (button.top() - area.top()).max(0.0);
+    if wanted <= below || (wanted > above && below >= above) {
+        (button.bottom(), wanted.min(below))
+    } else {
+        let height = wanted.min(above);
+        (button.top() - height, height)
+    }
+}
+
+/// A dropdown that picks one of `options`.
+///
+/// Stands in for [`egui::ComboBox`], which chooses the side its list opens on
+/// from the size the list had last time. Near the bottom of the pane that size
+/// is already squeezed, so it always "fits" and most of the list stays hidden.
+/// Here the height comes from the number of options instead.
+pub fn dropdown<T: Copy + PartialEq>(
+    ui: &mut Ui,
+    id: &str,
+    width: f32,
+    value: &mut T,
+    options: &[T],
+    label: impl Fn(T) -> String,
+) -> Response {
+    let id = ui.make_persistent_id(id);
+    let popup_id = id.with("popup");
+    let row_h = ui.spacing().interact_size.y;
+    let (_, rect) = ui.allocate_space(Vec2::new(width, row_h));
+    let mut response = ui.interact(rect, id, Sense::click());
+
+    if !ui.is_enabled() {
+        // A batch can start while a list is open; its settings are locked then.
+        if ui.memory(|m| m.is_popup_open(popup_id)) {
+            ui.memory_mut(|m| m.close_popup());
+        }
+    } else if response.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(popup_id));
+    }
+    let open = ui.memory(|m| m.is_popup_open(popup_id));
+
+    let gap = ui.spacing().item_spacing.y;
+    let frame = egui::Frame::popup(ui.style());
+    let margin = frame.total_margin().sum();
+    let rows = options.len() as f32;
+    let wanted = (rows * row_h + (rows - 1.0).max(0.0) * gap).min(ui.spacing().combo_height);
+    let (top, height) = place_list(rect, ui.ctx().available_rect(), wanted + margin.y);
+
+    let selected = label(*value);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, &selected));
+
+    if ui.is_rect_visible(rect) {
+        let visuals = if open {
+            ui.visuals().widgets.open
+        } else {
+            *ui.style().interact(&response)
+        };
+        ui.painter().rect(
+            rect.expand(visuals.expansion),
+            visuals.rounding,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+        );
+
+        let inner = rect.shrink2(ui.spacing().button_padding);
+        ui.painter()
+            .with_clip_rect(inner.expand2(Vec2::new(0.0, 4.0)))
+            .text(
+                inner.left_center(),
+                Align2::LEFT_CENTER,
+                &selected,
+                TextStyle::Button.resolve(ui.style()),
+                visuals.text_color(),
+            );
+
+        let half = Vec2::new(6.0, 4.0);
+        let c = egui::pos2(inner.right() - 8.5, inner.center().y);
+        // Points to the side the list opens on.
+        let dir = if top < rect.top() { -1.0 } else { 1.0 };
+        ui.painter().add(egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(c.x - half.x, c.y - half.y * dir),
+                egui::pos2(c.x + half.x, c.y - half.y * dir),
+                egui::pos2(c.x, c.y + half.y * dir),
+            ],
+            visuals.fg_stroke.color,
+            Stroke::NONE,
+        ));
+    }
+
+    if open {
+        egui::Area::new(popup_id)
+            .order(egui::Order::Foreground)
+            // Already placed inside the pane; egui would move it according to
+            // the size it had last time.
+            .constrain(false)
+            .fixed_pos(egui::pos2(rect.left(), top))
+            .show(ui.ctx(), |ui| {
+                frame.show(ui, |ui| {
+                    ui.with_layout(egui::Layout::top_down_justified(Align::LEFT), |ui| {
+                        ui.set_width(rect.width() - margin.x);
+                        egui::ScrollArea::vertical()
+                            .max_height(height - margin.y)
+                            .min_scrolled_height(0.0)
+                            .show(ui, |ui| {
+                                ui.style_mut().wrap = Some(false);
+                                for &option in options {
+                                    if ui.selectable_value(value, option, label(option)).changed() {
+                                        response.mark_changed();
+                                    }
+                                }
+                            });
+                    });
+                });
+            });
+
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) || response.clicked_elsewhere() {
+            ui.memory_mut(|m| m.close_popup());
+        }
+    }
+    response
+}
+
+// ---------------------------------------------------------------------------
 // Toggles
 // ---------------------------------------------------------------------------
 
@@ -859,5 +991,86 @@ mod tests {
         assert_eq!(parse_number("%"), None);
         assert_eq!(parse_number("."), None);
         assert_eq!(parse_number("abc"), None);
+    }
+
+    /// Draws a dropdown with its button's top at `y`, opens it, and returns the
+    /// button, the list and the pane they have to stay in.
+    fn open_dropdown(window_h: f32, y: f32, options: &[u32]) -> (Rect, Rect, Rect) {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let (mut button, mut id, mut pane) = (Rect::NOTHING, None, Rect::NOTHING);
+        let mut value = options[0];
+        for frame in 0..8 {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(880.0, window_h),
+                )),
+                ..Default::default()
+            };
+            if frame == 2 || frame == 3 {
+                let pos = button.center();
+                input.events.push(egui::Event::PointerMoved(pos));
+                input.events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: frame == 2,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(input, |ctx| {
+                egui::TopBottomPanel::bottom("action")
+                    .exact_height(100.0)
+                    .show(ctx, |_| {});
+                pane = ctx.available_rect();
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::none())
+                    .show(ctx, |ui| {
+                        ui.add_space(y);
+                        let r = dropdown(ui, "d", 300.0, &mut value, options, |v| v.to_string());
+                        button = r.rect;
+                        id = Some(r.id);
+                    });
+            });
+        }
+        let popup = id.unwrap().with("popup");
+        assert!(ctx.memory(|m| m.is_popup_open(popup)), "it did not open");
+        let list = ctx.memory(|m| m.area_rect(popup)).unwrap();
+        (button, list, pane)
+    }
+
+    #[test]
+    fn a_dropdown_near_the_bottom_shows_its_whole_list() {
+        let options = [100, 75, 50, 25, 5];
+        let (_, roomy, _) = open_dropdown(900.0, 100.0, &options);
+        // Five rows, the gaps between them and the frame around them.
+        let full = 5.0 * theme::CTRL_H + 4.0 * 8.0;
+        assert!(roomy.height() >= full, "{roomy:?}");
+        for y in [100.0, 400.0, 560.0, 600.0, 700.0, 760.0] {
+            let (button, list, pane) = open_dropdown(900.0, y, &options);
+            assert!(
+                (list.height() - roomy.height()).abs() < 1.0,
+                "y {y}: {list:?}"
+            );
+            assert!(pane.expand(1.0).contains_rect(list), "y {y}: {list:?}");
+            assert!(
+                !list.shrink(1.0).intersects(button),
+                "y {y}: covers the button"
+            );
+        }
+    }
+
+    #[test]
+    fn a_list_too_long_for_either_side_stays_inside_the_pane() {
+        let options: Vec<u32> = (0..12).collect();
+        for y in [0.0, 150.0, 220.0, 300.0, 440.0] {
+            let (button, list, pane) = open_dropdown(580.0, y, &options);
+            assert!(pane.expand(1.0).contains_rect(list), "y {y}: {list:?}");
+            assert!(
+                !list.shrink(1.0).intersects(button),
+                "y {y}: covers the button"
+            );
+            assert!(list.height() > 150.0, "y {y}: {list:?}");
+        }
     }
 }

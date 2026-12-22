@@ -177,6 +177,12 @@ pub fn live_count() -> usize {
     lock_state().live.len()
 }
 
+/// Whether [`terminate_all`] has been called for the current run: a child that
+/// failed now was most likely killed, and its failure says nothing.
+pub fn is_terminating() -> bool {
+    lock_state().terminating
+}
+
 /// Clears the "terminating" latch set by [`terminate_all`] so a new run can
 /// spawn children again.
 pub fn resume() {

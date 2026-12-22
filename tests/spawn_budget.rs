@@ -284,3 +284,48 @@ fn trimming_silence_without_normalization_still_costs_one_process() {
     };
     assert_eq!(spawns_for(opts, 5.0), 1, "encode only");
 }
+
+#[test]
+#[ignore]
+fn the_high_and_low_pass_cost_no_process() {
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    // They are part of the chain every pass already carries, in both pipelines
+    // and without normalization too.
+    for (automixer, target_lufs, expected) in [
+        (false, Some(-16.0), 3),
+        (false, None, 1),
+        (true, Some(-16.0), 4),
+    ] {
+        let opts = ProcessingOptions {
+            automixer,
+            target_lufs,
+            high_pass_hz: Some(60.0),
+            low_pass_hz: Some(16_000.0),
+            ..Default::default()
+        };
+        assert_eq!(spawns_for(opts, 5.0), expected, "automixer {automixer}");
+    }
+}
+
+#[test]
+#[ignore]
+fn verifying_the_output_costs_exactly_one_process() {
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    for (automixer, target_lufs, expected) in [
+        (false, Some(-16.0), 3 + 1),
+        (false, None, 1 + 1),
+        (true, Some(-16.0), 4 + 1),
+    ] {
+        let opts = ProcessingOptions {
+            automixer,
+            target_lufs,
+            verify_output: true,
+            ..Default::default()
+        };
+        assert_eq!(spawns_for(opts, 5.0), expected, "automixer {automixer}");
+    }
+}

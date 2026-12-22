@@ -149,6 +149,50 @@ impl SilencePad {
     }
 }
 
+/// Length of a fade at one edge of a take trimmed with Silero VAD.
+///
+/// The longest one is shorter than the margin kept around the speech
+/// ([`crate::vad::MARGIN_SECS`]), so no choice here can fade the voice itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum VadFade {
+    Ms100,
+    #[default]
+    Ms75,
+    Ms50,
+    Ms25,
+    /// Only enough to keep the cut from clicking.
+    Ms5,
+}
+
+impl VadFade {
+    /// Returns the length of the fade, in seconds.
+    pub fn secs(self) -> f64 {
+        match self {
+            Self::Ms100 => 0.100,
+            Self::Ms75 => 0.075,
+            Self::Ms50 => 0.050,
+            Self::Ms25 => 0.025,
+            Self::Ms5 => 0.005,
+        }
+    }
+
+    /// Human-readable label for the UI dropdown.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ms100 => "100 ms",
+            Self::Ms75 => "75 ms",
+            Self::Ms50 => "50 ms",
+            Self::Ms25 => "25 ms",
+            Self::Ms5 => "5 ms",
+        }
+    }
+
+    /// All variants in dropdown order.
+    pub fn all() -> &'static [VadFade] {
+        &[Self::Ms100, Self::Ms75, Self::Ms50, Self::Ms25, Self::Ms5]
+    }
+}
+
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 pub struct LoudnormStats {
     pub input_i: String,
@@ -209,6 +253,13 @@ pub enum AppMsg {
     Finished,
     Stopped,
     AnalysisResult(f32),
+    /// One file has been through the output verification.
+    Verified {
+        /// What the check found, ready for the log.
+        line: String,
+        /// Whether it found a problem, or could not be carried out.
+        flagged: bool,
+    },
 }
 
 // ---------------------------------------------------------------------------
@@ -377,6 +428,11 @@ impl OggMode {
 // Processing Options
 // ---------------------------------------------------------------------------
 
+/// Cutoffs offered for the high-pass filter, in Hz.
+pub const HIGH_PASS_HZ: std::ops::RangeInclusive<f32> = 1.0..=80.0;
+/// Cutoffs offered for the low-pass filter, in Hz.
+pub const LOW_PASS_HZ: std::ops::RangeInclusive<f32> = 16_000.0..=20_000.0;
+
 /// Bundles all parameters needed by `process_single_file`.
 ///
 /// This replaces the long parameter list and makes it easier to add new
@@ -417,6 +473,16 @@ pub struct ProcessingOptions {
     /// `trim_silence_pad` are ignored while this is on. Ignored when
     /// `trim_silence` is off. See `crate::vad`.
     pub trim_silence_vad: bool,
+    /// Fade at the start of a take trimmed with Silero VAD. Ignored unless
+    /// `trim_silence_vad` is in use; the threshold trim does not fade.
+    pub vad_fade_in: VadFade,
+    /// Fade at the end, under the same condition.
+    pub vad_fade_out: VadFade,
+    /// High-pass cutoff in Hz, from [`HIGH_PASS_HZ`]; `None` is off. With the
+    /// automixer on it takes the place of that chain's fixed 40 Hz high pass.
+    pub high_pass_hz: Option<f32>,
+    /// Low-pass cutoff in Hz, from [`LOW_PASS_HZ`]; `None` is off.
+    pub low_pass_hz: Option<f32>,
     pub output_format: OutputFormat,
     /// Bitrate in kbps for lossy formats (MP3, OGG, Opus). Ignored for lossless,
     /// and for OGG in [`OggMode::Variable`].
@@ -425,6 +491,10 @@ pub struct ProcessingOptions {
     pub ogg_mode: OggMode,
     /// Vorbis `-q:a` level for [`OggMode::Variable`]. Ignored otherwise.
     pub ogg_quality: u8,
+    /// Decodes every written file and compares it with the signal that went
+    /// into the encoder. Costs one ffmpeg process per file and only ever
+    /// reports; it never fails or removes a file. See `crate::verify`.
+    pub verify_output: bool,
     /// Optional channel back to the UI log, for conditions the caller should
     /// see but that are not errors -- currently only the memory gate making a
     /// file wait, which without an explanation is indistinguishable from a hang.
@@ -460,10 +530,15 @@ impl Default for ProcessingOptions {
             trim_silence_threshold: SilenceThreshold::Recommended,
             trim_silence_pad: SilencePad::Tight,
             trim_silence_vad: false,
+            high_pass_hz: None,
+            low_pass_hz: None,
+            vad_fade_in: VadFade::default(),
+            vad_fade_out: VadFade::default(),
             output_format: OutputFormat::Pcm24Wav,
             bitrate_kbps: 128,
             ogg_mode: OggMode::Variable,
             ogg_quality: OggMode::DEFAULT_QUALITY,
+            verify_output: false,
             log: None,
         }
     }
@@ -535,6 +610,24 @@ mod tests {
     #[test]
     fn silence_threshold_default_is_recommended() {
         assert_eq!(SilenceThreshold::default(), SilenceThreshold::Recommended);
+    }
+
+    #[test]
+    fn vad_fades_match_their_labels_and_fit_inside_the_margin() {
+        let ms: Vec<u32> = VadFade::all()
+            .iter()
+            .map(|f| (f.secs() * 1000.0).round() as u32)
+            .collect();
+        assert_eq!(ms, [100, 75, 50, 25, 5]);
+        for f in VadFade::all() {
+            let label = format!("{} ms", (f.secs() * 1000.0).round());
+            assert_eq!(f.label(), label);
+            assert!(
+                f.secs() < crate::vad::MARGIN_SECS,
+                "{f:?} reaches the speech"
+            );
+        }
+        assert_eq!(VadFade::default(), VadFade::Ms75);
     }
 
     #[test]

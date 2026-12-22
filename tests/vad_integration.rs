@@ -45,7 +45,7 @@ use common::{
 use std::path::{Path, PathBuf};
 use vocan::ffmpeg::{reset_spawn_count, spawn_count};
 use vocan::processing::process_single_file;
-use vocan::types::{AppMsg, OutputFormat, ProcessingOptions};
+use vocan::types::{AppMsg, OutputFormat, ProcessingOptions, VadFade};
 use vocan::vad;
 
 /// Two model frames.
@@ -653,4 +653,51 @@ fn a_stream_that_starts_late_keeps_its_ending() {
         (got / want - 1.0).abs() < 0.02,
         "ending {got}, wanted {want}"
     );
+}
+
+#[test]
+#[ignore]
+fn the_chosen_fades_are_the_ones_in_the_output() {
+    if skip_if_no_vad() || skip_if_no_vad_fixture() {
+        return;
+    }
+    // The gain is read off by dividing by the same cut with 5 ms fades: past
+    // those first and last 5 ms the two files differ only by the fade.
+    let dir = tempfile::tempdir().unwrap();
+    let take = dir.path().join("take.wav");
+    make_take(&take, 3.0, 1.0, 1.0, 1);
+    let cut = |fade_in, fade_out| {
+        let (out, _) = run(
+            &take,
+            ProcessingOptions {
+                vad_fade_in: fade_in,
+                vad_fade_out: fade_out,
+                ..vad_opts()
+            },
+        );
+        read_wav_samples_f32(&out)
+    };
+    let plain = cut(VadFade::Ms5, VadFade::Ms5);
+    let n = plain.len();
+    let ms = |m: usize| m * 16;
+
+    for &fade in &VadFade::all()[..4] {
+        let len = (fade.secs() * 1000.0) as usize;
+        // Fade in only, then fade out only: each must leave the other edge be.
+        let faded_in = cut(fade, VadFade::Ms5);
+        let faded_out = cut(VadFade::Ms5, fade);
+        assert_eq!((faded_in.len(), faded_out.len()), (n, n));
+        let gain = |x: &[f32], from: usize, to: usize| rms(&x[from..to]) / rms(&plain[from..to]);
+
+        // Halfway through a linear fade the gain is a half.
+        let mid = ms(len) / 2;
+        let half = gain(&faded_in, mid - 32, mid + 32);
+        assert!((half - 0.5).abs() < 0.05, "{fade:?} in: {half}");
+        let half = gain(&faded_out, n - mid - 32, n - mid + 32);
+        assert!((half - 0.5).abs() < 0.05, "{fade:?} out: {half}");
+
+        // Past the fade, and at the other edge, nothing is touched.
+        assert!((gain(&faded_in, ms(len + 1), n) - 1.0).abs() < 1e-3);
+        assert!((gain(&faded_out, 0, n - ms(len + 1)) - 1.0).abs() < 1e-3);
+    }
 }

@@ -1504,7 +1504,7 @@ impl AudioBatchApp {
                     },
                 )
                 .on_hover_text(
-                    "Anything quieter than this counts as silence.\n\
+                    "Anything whose peaks stay below this counts as silence.\n\
                  Too low and a noisy room hides the silence entirely, so nothing is\n\
                  trimmed; too high and quiet consonants go with it.\n\
                  With Clean up on, the trim runs last, on the denoised signal.",

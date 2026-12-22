@@ -603,7 +603,7 @@ fn the_threshold_preset_decides_whether_a_noisy_take_is_trimmed_at_all() {
         return;
     }
     // The whole justification for the preset existing. The "silence" here is a
-    // real room floor at -38 dB RMS, not digital zero: it sits *above* the
+    // real room floor at -38 dB RMS (-33 dB peak), not digital zero: it sits *above* the
     // Recommended threshold, so that preset can find no silence and correctly
     // trims nothing. Hard sits below the floor and trims properly.
     //
@@ -733,18 +733,42 @@ fn trim_silence_reports_a_fully_silent_file_instead_of_writing_an_empty_one() {
 
 #[test]
 #[ignore]
+fn the_threshold_judges_peaks_so_a_quiet_ending_survives() {
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    // A loud second, then half a second that peaks 1.5 dB over the threshold
+    // (RMS 1.5 dB under it), the way a word dies away. Judged by RMS, the
+    // ending is cut off; the dead air around the line goes either way.
+    let secs = processed_secs(&trim_only_opts(), "quiet_ending", 48000, |path| {
+        let tone = |secs: f32, amplitude: f32| {
+            (0..(secs * 48000.0) as usize).map(move |i| {
+                amplitude * (std::f32::consts::TAU * 440.0 * i as f32 / 48000.0).sin()
+            })
+        };
+        let samples: Vec<f32> = tone(1.0, 0.0)
+            .chain(tone(1.0, 0.3))
+            .chain(tone(0.5, 10f32.powf(-43.5 / 20.0)))
+            .chain(tone(1.0, 0.0))
+            .collect();
+        common::write_f32_wav(path, &samples, 48000);
+    });
+    assert!((secs - 1.5).abs() < 0.03, "kept {secs:.3} s of 1.5 s");
+}
+
+#[test]
+#[ignore]
 fn a_take_too_quiet_for_the_threshold_is_an_error_in_every_format() {
     if skip_if_no_ffmpeg() {
         return;
     }
-    // A sine peaking 1 dB over the threshold has its RMS 2 dB under it, so the
-    // trim removes all of it.
+    // Peaks 1 dB under the -45 dB threshold: the trim removes all of it.
     let dir = tempfile::tempdir().unwrap();
     let input_base = dir.path().join("in");
     let output_base = dir.path().join("out");
     std::fs::create_dir_all(&input_base).unwrap();
     let input_path = input_base.join("quiet.wav");
-    common::write_sine_wav(&input_path, 2.0, 48000, 440.0, 10f32.powf(-44.0 / 20.0));
+    common::write_sine_wav(&input_path, 2.0, 48000, 440.0, 10f32.powf(-46.0 / 20.0));
 
     for &format in OutputFormat::all() {
         for target_lufs in [None, Some(-16.0)] {
@@ -781,8 +805,9 @@ fn the_automixer_guard_neither_passes_an_empty_file_nor_rejects_a_good_one() {
     if skip_if_no_ffmpeg() {
         return;
     }
-    // Clean up adds about 12 dB before the trim. At -52.5 dB peak a 440 Hz tone
-    // still ends up under -45 dB RMS; a 3 kHz tone at -55 dB ends up over it.
+    // Clean up adds 4 dB before the trim, less 2 dB at 440 Hz and 2 dB more at
+    // 3 kHz. A 440 Hz tone at -50 dB therefore ends up under the -45 dB
+    // threshold and a 3 kHz one at -49 dB over it.
     let dir = tempfile::tempdir().unwrap();
     let input_base = dir.path().join("in");
     let output_base = dir.path().join("out");
@@ -797,10 +822,10 @@ fn the_automixer_guard_neither_passes_an_empty_file_nor_rejects_a_good_one() {
         process_single_file(&input, &input_base, &output_base, &opts, &ffmpeg_path())
     };
 
-    go("empty.wav", 440.0, -52.5).expect_err("nothing survives the trim");
+    go("empty.wav", 440.0, -50.0).expect_err("nothing survives the trim");
     assert!(!output_base.join("empty.wav").exists());
 
-    go("good.wav", 3000.0, -55.0).expect("this one survives the trim");
+    go("good.wav", 3000.0, -49.0).expect("this one survives the trim");
     let secs = common::wav_secs(&output_base.join("good.wav"));
     assert!((secs - 2.0).abs() < 0.1, "kept {secs} s");
 }

@@ -80,8 +80,8 @@ pub fn write_take_with_noise_floor_wav(
     let total = samples(lead) + samples(tone) * 2 + samples(gap) + samples(tail);
     // One noise stream laid under the whole take, so the floor is continuous
     // across the boundaries rather than restarting at each section.
-    // The floor is specified as RMS because that is what `silenceremove`
-    // measures. Uniform noise in [-A, A] has RMS A/sqrt(3), so the peak
+    // The floor is specified as RMS; the trim compares peaks, which for this
+    // noise are 4.8 dB higher. Uniform noise in [-A, A] has RMS A/sqrt(3), so the peak
     // amplitude handed to the generator is the requested RMS scaled back up.
     let noise = xorshift_noise(
         total,

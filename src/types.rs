@@ -76,7 +76,9 @@ pub enum SilenceThreshold {
 }
 
 impl SilenceThreshold {
-    /// Returns the threshold in dB below which audio is treated as silence.
+    /// Returns the threshold in dB below which audio is treated as silence. It
+    /// is compared with the peak level, not the RMS (see
+    /// `crate::processing::trim_silence_chain`).
     pub fn db(self) -> f32 {
         match self {
             Self::Safe => -60.0,

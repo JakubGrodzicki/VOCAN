@@ -21,8 +21,8 @@ use crate::theme;
 // `widgets::card(ui, ..)` reads better than the (legal, but confusing)
 // `ui::card(ui, ..)`.
 use crate::types::{
-    AppMsg, NormResult, OggMode, OutputFormat, ProcessingOptions, ReductionProfile, SilencePad,
-    SilenceThreshold, VadFade, HIGH_PASS_HZ, LOW_PASS_HZ,
+    AppMsg, NormResult, OggMode, OutputFormat, OutputSampleRate, ProcessingOptions,
+    ReductionProfile, SilencePad, SilenceThreshold, VadFade, HIGH_PASS_HZ, LOW_PASS_HZ,
 };
 use crate::ui as widgets;
 use crate::vad;
@@ -92,6 +92,8 @@ pub struct AudioBatchApp {
     dfn3_available: bool,
     /// Output format selector (ADPCM, PCM, FLAC, MP3, OGG, Opus).
     output_format: OutputFormat,
+    /// Sample rate of the written files. Unused by Opus.
+    output_sample_rate: OutputSampleRate,
     /// Bitrate for lossy formats (MP3, OGG, Opus). Unused by OGG in Variable mode.
     bitrate_kbps: u32,
     /// OGG Variable (quality) or Constant (bitrate).
@@ -369,6 +371,7 @@ impl AudioBatchApp {
             vad_available: vad::available(),
             dfn3_available: audio_effects::dfn3_available(&ffmpeg_path),
             output_format: OutputFormat::default(),
+            output_sample_rate: OutputSampleRate::default(),
             bitrate_kbps: 128,
             ogg_mode: OggMode::Variable,
             ogg_quality: OggMode::DEFAULT_QUALITY,
@@ -790,6 +793,7 @@ impl AudioBatchApp {
                 .low_pass
                 .then(|| (self.low_pass_khz * 10.0).round() * 100.0),
             output_format: self.output_format,
+            output_sample_rate: self.output_sample_rate,
             bitrate_kbps: self.bitrate_kbps,
             ogg_mode: self.ogg_mode,
             ogg_quality: self.ogg_quality,
@@ -1100,12 +1104,18 @@ impl AudioBatchApp {
     /// leads with whatever would stop a run: missing folders first, the
     /// format only once there is nothing to warn about.
     fn format_short(&self) -> String {
-        format_short(
+        let format = format_short(
             self.output_format,
             self.bitrate_kbps,
             self.ogg_mode,
             self.ogg_quality,
-        )
+        );
+        // Only a forced rate is worth the room, and Opus ignores the setting.
+        if self.output_sample_rate.hz().is_some() && self.output_format != OutputFormat::Opus {
+            format!("{format}, {}", self.output_sample_rate.label())
+        } else {
+            format
+        }
     }
 
     fn summary_files(&self) -> (String, egui::Color32) {
@@ -1352,8 +1362,12 @@ impl AudioBatchApp {
             ui.add_space(11.0);
             let font = TextStyle::Body.resolve(ui.style());
             // "Mode" carries the "?" beside it, so its column needs the room.
-            let w = label_col(ui, &["Format", "Bitrate", "Quality"], font.clone())
-                .max(label_col(ui, &["Mode"], font) + widgets::HELP_ICON_W + 4.0);
+            let w = label_col(
+                ui,
+                &["Format", "Bitrate", "Quality", "Sample rate"],
+                font.clone(),
+            )
+            .max(label_col(ui, &["Mode"], font) + widgets::HELP_ICON_W + 4.0);
             ui.horizontal(|ui| {
                 ui.allocate_ui_with_layout(
                     Vec2::new(w, 30.0),
@@ -1446,6 +1460,29 @@ impl AudioBatchApp {
                         &mut self.bitrate_kbps,
                         self.output_format.bitrate_options(),
                         |b| format!("{b} kbps"),
+                    );
+                });
+            }
+
+            // Opus has one rate only, which its hint below states.
+            if self.output_format != OutputFormat::Opus {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(w, 30.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.label(RichText::new("Sample rate").color(theme::TXT2));
+                        },
+                    );
+                    let combo_w = ui.available_width();
+                    widgets::dropdown(
+                        ui,
+                        "sample_rate_combo",
+                        combo_w - 8.0,
+                        &mut self.output_sample_rate,
+                        OutputSampleRate::all(),
+                        |r| r.label().to_owned(),
                     );
                 });
             }
@@ -2732,6 +2769,7 @@ mod tests {
             high_pass_hz,
             low_pass_hz,
             output_format,
+            output_sample_rate,
             bitrate_kbps,
             ogg_mode,
             ogg_quality,
@@ -2766,6 +2804,7 @@ mod tests {
         assert_eq!(vad_fade_in, d.vad_fade_in);
         assert_eq!(vad_fade_out, d.vad_fade_out);
         assert_eq!(output_format, d.output_format);
+        assert_eq!(output_sample_rate, d.output_sample_rate);
         assert_eq!(bitrate_kbps, d.bitrate_kbps);
         assert_eq!(ogg_mode, d.ogg_mode);
         assert_eq!(ogg_quality, d.ogg_quality);

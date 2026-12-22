@@ -112,6 +112,8 @@ here. Before a release, or after any GUI-adjacent change, run through:
 6. Pick each Output Format in turn; confirm the bitrate field only appears
    for MP3/OGG/Opus. For Opus, confirm the compatibility warning is shown, the
    list is 16-256 kbps, and switching from MP3 at 320 lands on a valid value.
+   Confirm the Sample rate field is there for every format except Opus, and that
+   a forced rate shows next to the format in the "Files" row of the rail.
 7. Click "START PROCESSING" on a small folder; watch the progress bar and
    log pane (colors: red for `[ERROR]` lines).
 8. Click "Stop" mid-run; confirm it actually stops and the UI returns to an

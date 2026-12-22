@@ -1557,3 +1557,73 @@ fn verification_catches_damaged_files() {
     std::fs::write(&junk, b"not audio at all").unwrap();
     assert!(check(&junk).is_err());
 }
+
+// ---------------------------------------------------------------------------
+// Forced sample rate
+// ---------------------------------------------------------------------------
+
+/// Every format at every offered rate, through all four encode paths, from one
+/// source below the target and one above what OGG Constant can encode. The
+/// length must survive the conversion, and the output check must accept it.
+#[test]
+#[ignore]
+fn a_forced_sample_rate_reaches_every_format() {
+    use vocan::ffmpeg::probe_input;
+    use vocan::types::{OggMode, OutputSampleRate};
+
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input_base = dir.path().join("in");
+    std::fs::create_dir_all(&input_base).unwrap();
+
+    for source_rate in [22_050, 96_000] {
+        let input = input_base.join(format!("{source_rate}.wav"));
+        write_sine_wav(&input, 2.0, source_rate, 1000.0, 0.3);
+        for &format in OutputFormat::all() {
+            if !ffmpeg_has_encoder(format.ffmpeg_codec()) {
+                eprintln!("SKIP: no '{}' encoder", format.ffmpeg_codec());
+                continue;
+            }
+            for &rate in OutputSampleRate::all() {
+                let Some(hz) = rate.hz() else { continue };
+                for (automixer, target_lufs) in [
+                    (false, None),
+                    (false, Some(-20.0)),
+                    (true, None),
+                    (true, Some(-20.0)),
+                ] {
+                    let case = format!(
+                        "{source_rate} Hz -> {format:?} {rate:?}, automixer={automixer}, \
+                         lufs={target_lufs:?}"
+                    );
+                    let opts = ProcessingOptions {
+                        target_lufs,
+                        automixer,
+                        output_format: format,
+                        output_sample_rate: rate,
+                        ogg_mode: OggMode::Constant,
+                        ..Default::default()
+                    };
+                    let (line, flagged) = verified(&input, &input_base, opts);
+                    assert!(!flagged, "{case}: {line}");
+
+                    let out = input_base
+                        .join("out")
+                        .join(input.file_name().unwrap())
+                        .with_extension(format.extension());
+                    let (sr, secs) = probe_input(&out, &ffmpeg_path());
+                    let expected = if format == OutputFormat::Opus {
+                        48_000
+                    } else {
+                        hz
+                    };
+                    assert_eq!(sr, Some(expected), "{case}");
+                    let secs = secs.expect("duration");
+                    assert!((secs - 2.0).abs() < 0.15, "{case}: {secs} s");
+                }
+            }
+        }
+    }
+}

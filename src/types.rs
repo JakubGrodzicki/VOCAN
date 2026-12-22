@@ -384,6 +384,47 @@ impl OutputFormat {
     }
 }
 
+/// Sample rate of the written files.
+///
+/// Opus ignores it: libopus takes neither 44.1 nor 32 kHz, so those files are
+/// always 48 kHz. Every other format accepts all of these.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum OutputSampleRate {
+    /// Whatever the source file has.
+    #[default]
+    Source,
+    Hz48000,
+    Hz44100,
+    Hz32000,
+}
+
+impl OutputSampleRate {
+    /// The forced rate in Hz, or `None` to keep the source's.
+    pub fn hz(self) -> Option<u32> {
+        match self {
+            Self::Source => None,
+            Self::Hz48000 => Some(48_000),
+            Self::Hz44100 => Some(44_100),
+            Self::Hz32000 => Some(32_000),
+        }
+    }
+
+    /// Human-readable label for the UI dropdown.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Source => "Same as source",
+            Self::Hz48000 => "48 kHz",
+            Self::Hz44100 => "44.1 kHz",
+            Self::Hz32000 => "32 kHz",
+        }
+    }
+
+    /// All variants in dropdown order.
+    pub fn all() -> &'static [OutputSampleRate] {
+        &[Self::Source, Self::Hz48000, Self::Hz44100, Self::Hz32000]
+    }
+}
+
 /// How OGG Vorbis spends its bits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum OggMode {
@@ -484,6 +525,8 @@ pub struct ProcessingOptions {
     /// Low-pass cutoff in Hz, from [`LOW_PASS_HZ`]; `None` is off.
     pub low_pass_hz: Option<f32>,
     pub output_format: OutputFormat,
+    /// Sample rate of the written files. Ignored for Opus.
+    pub output_sample_rate: OutputSampleRate,
     /// Bitrate in kbps for lossy formats (MP3, OGG, Opus). Ignored for lossless,
     /// and for OGG in [`OggMode::Variable`].
     pub bitrate_kbps: u32,
@@ -538,6 +581,7 @@ impl Default for ProcessingOptions {
             vad_fade_in: VadFade::default(),
             vad_fade_out: VadFade::default(),
             output_format: OutputFormat::Pcm24Wav,
+            output_sample_rate: OutputSampleRate::Source,
             bitrate_kbps: 128,
             ogg_mode: OggMode::Variable,
             ogg_quality: OggMode::DEFAULT_QUALITY,

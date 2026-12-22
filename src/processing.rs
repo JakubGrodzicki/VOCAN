@@ -530,7 +530,12 @@ fn with_reported_mode(result: NormResult, encode_stderr: &str) -> NormResult {
 // Output format helpers
 // ---------------------------------------------------------------------------
 
-/// Adds codec and bitrate arguments to the FFmpeg command based on the output format.
+/// Adds codec, bitrate and forced sample rate arguments to the FFmpeg command
+/// based on the output format.
+///
+/// The forced rate goes behind any `-ar <source rate>` the pipeline has already
+/// appended; the last one wins. FFmpeg converts after the whole `-af` chain, so
+/// the filters, the loudness and the trim are the same at every output rate.
 fn add_format_args(cmd: &mut std::process::Command, opts: &ProcessingOptions) {
     let format = opts.output_format;
     cmd.args(["-c:a", format.ffmpeg_codec()]);
@@ -543,6 +548,12 @@ fn add_format_args(cmd: &mut std::process::Command, opts: &ProcessingOptions) {
         }
     } else if format.needs_bitrate() {
         cmd.args(["-b:a", &format!("{}k", opts.bitrate_kbps)]);
+    }
+    // Opus has set its own rate above.
+    if format != OutputFormat::Opus {
+        if let Some(hz) = opts.output_sample_rate.hz() {
+            cmd.args(["-ar", &hz.to_string()]);
+        }
     }
     if opts.strip_metadata || format == OutputFormat::Opus {
         add_strip_metadata_args(cmd);
@@ -620,18 +631,20 @@ pub(crate) fn ogg_constant_max_kbps(sample_rate: u32) -> Option<u32> {
 /// is not changed to fit (a lower bitrate or another sample rate would not be
 /// what was asked for), so it fails, saying what to pick instead. `None` when
 /// the failure is anything else.
+///
+/// `source_rate` only counts when no output rate is forced.
 fn ogg_constant_refusal(
     opts: &ProcessingOptions,
-    sample_rate: Option<u32>,
+    source_rate: Option<u32>,
 ) -> Option<anyhow::Error> {
     if opts.output_format != OutputFormat::Ogg || opts.ogg_mode != OggMode::Constant {
         return None;
     }
-    let sr = sample_rate?;
+    let sr = opts.output_sample_rate.hz().or(source_rate)?;
     if sr > OGG_CONSTANT_MAX_RATE_HZ {
         return Some(anyhow!(
             "OGG Constant cannot be encoded at this file's {} Hz: libvorbis has no constant \
-             bitrate above {} Hz. Use the Variable mode, or convert the source to 48 kHz.",
+             bitrate above {} Hz. Use the Variable mode, or set Sample rate to 48 kHz.",
             sr,
             OGG_CONSTANT_MAX_RATE_HZ
         ));
@@ -640,7 +653,8 @@ fn ogg_constant_refusal(
     (opts.bitrate_kbps > max).then(|| {
         anyhow!(
             "OGG Constant {} kbps cannot be encoded at this file's {} Hz: libvorbis allows at \
-             most {} kbps for mono at that rate. Pick {} kbps or less, or the Variable mode.",
+             most {} kbps for mono at that rate. Pick {} kbps or less, the Variable mode, or a \
+             higher Sample rate.",
             opts.bitrate_kbps,
             sr,
             max,
@@ -1569,7 +1583,8 @@ pub fn process_single_file(
     let stderr = run_encode(&mut cmd, &output, level_trim(opts)).map_err(|e| {
         let ogg_constant =
             opts.output_format == OutputFormat::Ogg && opts.ogg_mode == OggMode::Constant;
-        let sr = ogg_constant.then(|| probe_input(input, ffmpeg).0).flatten();
+        let needs_probe = ogg_constant && opts.output_sample_rate.hz().is_none();
+        let sr = needs_probe.then(|| probe_input(input, ffmpeg).0).flatten();
         ogg_constant_refusal(opts, sr).unwrap_or(e)
     })?;
     verify_encode(input, input, &cmd, &output, opts, ffmpeg);
@@ -1580,6 +1595,7 @@ pub fn process_single_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::OutputSampleRate;
 
     fn stats() -> LoudnormStats {
         LoudnormStats {
@@ -1778,6 +1794,31 @@ mod tests {
     }
 
     #[test]
+    fn a_forced_sample_rate_comes_last_and_never_reaches_opus() {
+        for &format in OutputFormat::all() {
+            for &rate in OutputSampleRate::all() {
+                let mut cmd = Command::new("ffmpeg");
+                cmd.args(["-ar", "22050"]);
+                add_format_args(
+                    &mut cmd,
+                    &ProcessingOptions {
+                        output_format: format,
+                        output_sample_rate: rate,
+                        ..Default::default()
+                    },
+                );
+                let a = args_of(&cmd);
+                let last_ar = a.iter().rposition(|x| x == "-ar").unwrap();
+                let expected = match format {
+                    OutputFormat::Opus => 48_000,
+                    _ => rate.hz().unwrap_or(22_050),
+                };
+                assert_eq!(a[last_ar + 1], expected.to_string(), "{format:?} {rate:?}");
+            }
+        }
+    }
+
+    #[test]
     fn mp3_format_args_are_a_plain_bitrate() {
         assert_eq!(
             format_args_of(OutputFormat::Mp3, 64),
@@ -1838,6 +1879,11 @@ mod tests {
         opts.ogg_mode = OggMode::Variable;
         opts.bitrate_kbps = 128;
         assert!(ogg_constant_refusal(&opts, Some(16_000)).is_none());
+        // A forced rate is the one the encoder runs at, whatever the source has.
+        opts.ogg_mode = OggMode::Constant;
+        opts.output_sample_rate = OutputSampleRate::Hz48000;
+        assert!(ogg_constant_refusal(&opts, Some(16_000)).is_none());
+        assert!(ogg_constant_refusal(&opts, Some(96_000)).is_none());
     }
 
     #[test]

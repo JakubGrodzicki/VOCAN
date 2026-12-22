@@ -110,10 +110,16 @@ VOCAN can write these formats:
 - 24-bit PCM WAV. This is the default format. It is the standard bit depth for professional audio work.
 - FLAC. This format uses lossless compression.
 - MP3. You can set the bitrate: 32, 48, 64, 128, 256 or 320 kbps.
-- OGG Vorbis. Select a mode. **Variable** (the default) sets a quality level, q0 to q10, and the log shows the bitrate range the files came out at. **Constant** writes every file at exactly the bitrate you set: 36, 48, 64 or 128 kbps. Below 32 kHz, libvorbis does not accept every Constant bitrate. It allows at most 90 kbps at 22.05 and 24 kHz, 100 kbps at 16 kHz, 48 kbps at 11.025 kHz and 36 kbps at 8 kHz. Above 50 kHz (88.2 or 96 kHz sources, for example) libvorbis has no constant bitrate at all; use Variable there. VOCAN does not change the bitrate or the sample rate to fit: such a file fails with an error that says what to pick instead.
+- OGG Vorbis. Select a mode. **Variable** (the default) sets a quality level, q0 to q10, and the log shows the bitrate range the files came out at. **Constant** writes every file at exactly the bitrate you set: 36, 48, 64 or 128 kbps. Below 32 kHz, libvorbis does not accept every Constant bitrate. It allows at most 90 kbps at 22.05 and 24 kHz, 100 kbps at 16 kHz, 48 kbps at 11.025 kHz and 36 kbps at 8 kHz. Above 50 kHz (88.2 or 96 kHz sources, for example) libvorbis has no constant bitrate at all; use Variable there. Setting **Sample rate** (below) to 32, 44.1 or 48 kHz lifts all of these limits. VOCAN does not change the bitrate or the sample rate to fit on its own: such a file fails with an error that says what to pick instead.
 - Opus. You can set the bitrate, from 16 to 256 kbps. This format gives the smallest files for speech. VOCAN always writes Opus at 48 kHz, strips the metadata, and tunes the encoder for speech. Not every player, game engine or platform can play Opus, so check that the medium for your audio supports it.
 
 Every format is written mono. VOCAN downmixes a stereo source by averaging its channels, before the loudness measurement, so normalization corrects the level of the downmix. A recording with the voice on one channel only comes out 6 dB quieter after the downmix. Normalization restores that; without normalization, the file stays quieter.
+
+### Sample rate (optional)
+
+By default, every file keeps the sample rate of its source. To give all files the same rate, set **Sample rate**, under the output format, to 48, 44.1 or 32 kHz. This works for every format except Opus, which is always 48 kHz.
+
+VOCAN converts the rate last, after the filters, the normalization and the trim, so the setting does not change how they work. A lower rate removes the highest frequencies: at 32 kHz, nothing above 16 kHz is left. A rate higher than the source's makes PCM and FLAC files larger and does not improve the sound.
 
 ### Remove metadata (optional)
 
@@ -274,7 +280,7 @@ Do these steps to process a folder of audio files:
 2. Set the source folder and the output folder.
 3. To measure the average loudness of the source files, click **Analyze folder loudness...**. To apply this value as the target, click **Set as target**.
 4. To enable loudness normalization, select the **Normalize volume** checkbox. Set the target LUFS value and the target peak dBFS value. VOCAN uses the target peak value only as a fallback, when the LUFS measurement fails.
-5. Select an output format. If you select MP3, OGG or Opus, also set the bitrate.
+5. Select an output format. If you select MP3, OGG or Opus, also set the bitrate. To give every file the same sample rate, set **Sample rate**.
 6. To cut the silence off the start and the end of every take, select the **Trim silence** checkbox. This option sits in the **Files** section, with the other settings that apply to every file. It works on its own — you do not need to enable the Automixer for it. Then set:
    - **Silence below**: what counts as silence. Safe (−60 dB), Recommended (−45 dB), Hard (−32 dB), or MAX (−21 dB). If the trim seems to do nothing, your recordings are noisier than the preset expects — move one step up.
    - **Keep**: how much of the original silence stays at each end. Tight (0 ms), Short (0.25 s), Medium (0.5 s), or Long (1 s).
@@ -348,7 +354,7 @@ VOCAN runs the Rust chain at the **source sample rate**. Two steps are the excep
    - The **silence trim**, if it is on. It comes last in this chain, so the threshold judges the signal after every cleaning step has finished with it. See "Silence trimming" below.
 8. **Normalization**: VOCAN uses the two-pass EBU R128 method (`loudnorm`), with padding for short files, or peak normalization. For speech of 3 seconds or more this is usually `loudnorm`'s dynamic mode; see "Loudness normalization" in Features and "Loudness normalization fallback" below. VOCAN measures the pass-1 stats on the processed temporary WAV file. This method keeps the pass-1 measurement and the pass-2 normalization on the same signal.
 9. **Silero VAD cut**: if speech detection is on, VOCAN detects the speech on the output of the normalization chain and appends the cut behind it. See "Silero VAD speech detection" below.
-10. **Encoding**: VOCAN writes the file in the format that you selected, in mono. VOCAN restores the original sample rate (Opus is always 48 kHz).
+10. **Encoding**: VOCAN writes the file in the format that you selected, in mono. VOCAN restores the original sample rate, or converts to the one set in **Sample rate** (Opus is always 48 kHz).
 
 ### Silence trimming
 

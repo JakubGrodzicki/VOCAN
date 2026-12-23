@@ -193,6 +193,46 @@ impl VadFade {
     }
 }
 
+/// Silence added in front of a finished file and behind it.
+///
+/// Unlike [`SilencePad`], which only decides how much existing silence a trim
+/// leaves, this is new digital silence, always exactly this much at each end.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum AddedSilence {
+    #[default]
+    Ms150,
+    Ms125,
+    Ms100,
+    Ms50,
+}
+
+impl AddedSilence {
+    /// Returns the silence added at each end, in milliseconds.
+    pub fn ms(self) -> u32 {
+        match self {
+            Self::Ms150 => 150,
+            Self::Ms125 => 125,
+            Self::Ms100 => 100,
+            Self::Ms50 => 50,
+        }
+    }
+
+    /// Human-readable label for the UI dropdown.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ms150 => "150 ms",
+            Self::Ms125 => "125 ms",
+            Self::Ms100 => "100 ms",
+            Self::Ms50 => "50 ms",
+        }
+    }
+
+    /// All variants in dropdown order.
+    pub fn all() -> &'static [AddedSilence] {
+        &[Self::Ms150, Self::Ms125, Self::Ms100, Self::Ms50]
+    }
+}
+
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 pub struct LoudnormStats {
     pub input_i: String,
@@ -200,6 +240,13 @@ pub struct LoudnormStats {
     pub input_lra: String,
     pub input_thresh: String,
     pub target_offset: String,
+    /// The true-peak target the measurement ran with. Pass 2 has to use the same
+    /// one, `target_offset` depends on it.
+    #[serde(skip)]
+    pub target_tp: f32,
+    /// Length of the measured signal, padding included, if FFmpeg reported it.
+    #[serde(skip)]
+    pub secs: Option<f64>,
 }
 
 /// How FFmpeg's `loudnorm` actually normalized a file, as it reports it in the
@@ -236,6 +283,9 @@ pub enum NormResult {
     /// EBU R128 `loudnorm`, pass-1 measured on a silence-padded copy (files < 3s,
     /// or files >= 3s whose standard pass returned -inf/invalid).
     Padded { mode: Option<LoudnormMode> },
+    /// One constant gain to the LUFS target, with the limiter behind it to catch
+    /// the peaks. Used for files under 3 s when the limiter is on.
+    Gain { gain_db: f32 },
     /// Peak normalization fallback, used only when EBU R128 measurement
     /// (standard or padded) failed to produce a valid loudness value.
     Peak { gain_db: f32 },
@@ -474,6 +524,9 @@ pub const HIGH_PASS_HZ: std::ops::RangeInclusive<f32> = 1.0..=80.0;
 /// Cutoffs offered for the low-pass filter, in Hz.
 pub const LOW_PASS_HZ: std::ops::RangeInclusive<f32> = 16_000.0..=20_000.0;
 
+/// Ceilings offered for the limiter, in dBTP.
+pub const LIMITER_DBTP: std::ops::RangeInclusive<f32> = -3.0..=0.0;
+
 /// Bundles all parameters needed by `process_single_file`.
 ///
 /// This replaces the long parameter list and makes it easier to add new
@@ -482,6 +535,9 @@ pub const LOW_PASS_HZ: std::ops::RangeInclusive<f32> = 16_000.0..=20_000.0;
 pub struct ProcessingOptions {
     pub target_lufs: Option<f32>,
     pub target_peak_dbfs: f32,
+    /// True-peak ceiling of the limiter, from [`LIMITER_DBTP`]; `None` is off.
+    /// Independent of `target_lufs`.
+    pub limiter_dbtp: Option<f32>,
     pub automixer: bool,
     pub automixer_spectral_gate: bool,
     pub automixer_nn_dereverb: bool,
@@ -519,6 +575,10 @@ pub struct ProcessingOptions {
     pub vad_fade_in: VadFade,
     /// Fade at the end, under the same condition.
     pub vad_fade_out: VadFade,
+    /// Silence added at both ends of the finished audio; `None` is off.
+    /// Independent of `trim_silence`: it goes behind the trim if there is one,
+    /// and works the same without it.
+    pub added_silence: Option<AddedSilence>,
     /// High-pass cutoff in Hz, from [`HIGH_PASS_HZ`]; `None` is off. With the
     /// automixer on it takes the place of that chain's fixed 40 Hz high pass.
     pub high_pass_hz: Option<f32>,
@@ -534,6 +594,9 @@ pub struct ProcessingOptions {
     pub ogg_mode: OggMode,
     /// Vorbis `-q:a` level for [`OggMode::Variable`]. Ignored otherwise.
     pub ogg_quality: u8,
+    /// Gives OGG files the extension `.WAV`, the way Gothic expects its small
+    /// speech files. The content is the same OGG. Ignored for other formats.
+    pub ogg_as_wav: bool,
     /// Writes the file without the source's tags and chapters and without
     /// FFmpeg's version. Opus files are always written that way.
     pub strip_metadata: bool,
@@ -545,6 +608,22 @@ pub struct ProcessingOptions {
     /// see but that are not errors -- currently only the memory gate making a
     /// file wait, which without an explanation is indistinguishable from a hang.
     pub log: Option<Sender<AppMsg>>,
+}
+
+impl ProcessingOptions {
+    /// Whether the files are OGG Vorbis under a `.WAV` name.
+    pub fn writes_ogg_as_wav(&self) -> bool {
+        self.ogg_as_wav && self.output_format == OutputFormat::Ogg
+    }
+
+    /// Extension of the written files, without the dot.
+    pub fn output_extension(&self) -> &'static str {
+        if self.writes_ogg_as_wav() {
+            "WAV"
+        } else {
+            self.output_format.extension()
+        }
+    }
 }
 
 /// Mirrors the initial state of `AudioBatchApp`, so that constructing
@@ -562,6 +641,7 @@ impl Default for ProcessingOptions {
         Self {
             target_lufs: None,
             target_peak_dbfs: -3.0,
+            limiter_dbtp: None,
             automixer: false,
             automixer_spectral_gate: false,
             automixer_nn_dereverb: false,
@@ -580,11 +660,13 @@ impl Default for ProcessingOptions {
             low_pass_hz: None,
             vad_fade_in: VadFade::default(),
             vad_fade_out: VadFade::default(),
+            added_silence: None,
             output_format: OutputFormat::Pcm24Wav,
             output_sample_rate: OutputSampleRate::Source,
             bitrate_kbps: 128,
             ogg_mode: OggMode::Variable,
             ogg_quality: OggMode::DEFAULT_QUALITY,
+            ogg_as_wav: false,
             strip_metadata: false,
             verify_output: false,
             log: None,
@@ -622,6 +704,15 @@ mod tests {
     #[test]
     fn reduction_profile_default_is_recommended() {
         assert_eq!(ReductionProfile::default(), ReductionProfile::Recommended);
+    }
+
+    #[test]
+    fn added_silence_labels_match_the_lengths() {
+        let ms: Vec<u32> = AddedSilence::all().iter().map(|s| s.ms()).collect();
+        assert_eq!(ms, [150, 125, 100, 50]);
+        for s in AddedSilence::all() {
+            assert_eq!(s.label(), format!("{} ms", s.ms()));
+        }
     }
 
     #[test]

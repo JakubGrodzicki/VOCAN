@@ -45,7 +45,7 @@ use common::{
 use std::path::{Path, PathBuf};
 use vocan::ffmpeg::{reset_spawn_count, spawn_count};
 use vocan::processing::process_single_file;
-use vocan::types::{AppMsg, OutputFormat, ProcessingOptions, VadFade};
+use vocan::types::{AddedSilence, AppMsg, OutputFormat, ProcessingOptions, VadFade};
 use vocan::vad;
 
 /// Two model frames.
@@ -363,6 +363,55 @@ fn plain_pipeline_keeps_speech_plus_margins_and_fades_the_edges() {
         logs.iter().any(|l| l.contains("speech")),
         "the log should say what was found: {logs:?}"
     );
+}
+
+/// The cut is detected in front of the limiter and made behind it.
+#[test]
+#[ignore]
+fn the_limiter_does_not_move_the_speech_trim() {
+    if skip_if_no_vad_fixture() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let take = dir.path().join("take.wav");
+    make_take(&take, 8.0, 2.0, 2.0, 1);
+
+    let (plain, _) = run(&take, vad_opts());
+    let plain = read_wav_samples_f32(&plain);
+    let mut opts = vad_opts();
+    // Over every peak of this take, so that only a shift could change it.
+    opts.limiter_dbtp = Some(0.0);
+    let (limited, _) = run(&take, opts);
+    let limited = read_wav_samples_f32(&limited);
+
+    assert!(limited.len().abs_diff(plain.len()) <= 1);
+    let diff: Vec<f32> = plain.iter().zip(&limited).map(|(a, b)| a - b).collect();
+    assert!(rms(&diff) < rms(&plain) * 0.05, "the take moved or changed");
+}
+
+/// The added silence goes outside the cut: the margins and the fades stay.
+#[test]
+#[ignore]
+fn added_silence_goes_around_the_speech_trim() {
+    if skip_if_no_vad_fixture() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let take = dir.path().join("take.wav");
+    make_take(&take, 8.0, 2.0, 2.0, 1);
+
+    let (plain, _) = run(&take, vad_opts());
+    let plain_secs = wav_secs(&plain);
+    let mut opts = vad_opts();
+    opts.added_silence = Some(AddedSilence::Ms125);
+    let (out, _) = run(&take, opts);
+
+    assert!((wav_secs(&out) - plain_secs - 0.250).abs() < 0.001);
+    let samples = read_wav_samples_f32(&out);
+    let sr = hound::WavReader::open(&out).unwrap().spec().sample_rate as usize;
+    let n = sr * 120 / 1000;
+    assert!(samples[..n].iter().all(|s| s.abs() < 1e-4));
+    assert!(samples[samples.len() - n..].iter().all(|s| s.abs() < 1e-4));
 }
 
 /// The cut has to land on the normalized stream's timeline: a quiet take comes

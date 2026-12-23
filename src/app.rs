@@ -21,8 +21,9 @@ use crate::theme;
 // `widgets::card(ui, ..)` reads better than the (legal, but confusing)
 // `ui::card(ui, ..)`.
 use crate::types::{
-    AppMsg, NormResult, OggMode, OutputFormat, OutputSampleRate, ProcessingOptions,
-    ReductionProfile, SilencePad, SilenceThreshold, VadFade, HIGH_PASS_HZ, LOW_PASS_HZ,
+    AddedSilence, AppMsg, NormResult, OggMode, OutputFormat, OutputSampleRate, ProcessingOptions,
+    ReductionProfile, SilencePad, SilenceThreshold, VadFade, HIGH_PASS_HZ, LIMITER_DBTP,
+    LOW_PASS_HZ,
 };
 use crate::ui as widgets;
 use crate::vad;
@@ -40,6 +41,9 @@ pub struct AudioBatchApp {
     /// Target peak (dBFS) used as a peak-normalization fallback when EBU R128
     /// loudness measurement (standard or padded) fails.
     target_peak_dbfs: f32,
+    /// True-peak limiter, with or without the normalization.
+    limiter: bool,
+    limiter_dbtp: f32,
     /// Applies the Automixer chain before normalization: de-esser, the optional
     /// Rust modules below, then the fixed EQ and compressor.
     automixer: bool,
@@ -83,6 +87,10 @@ pub struct AudioBatchApp {
     /// Fades at the two edges of a take trimmed with Silero VAD.
     vad_fade_in: VadFade,
     vad_fade_out: VadFade,
+    /// Silence added at both ends of every file, after everything else and
+    /// whether or not the trim is on.
+    add_silence: bool,
+    added_silence: AddedSilence,
     /// Whether Silero VAD can run here: the platform has an ONNX Runtime and
     /// the model file was found. Looked up once at startup; the installer is
     /// what puts the file there, and a restart is what picks it up.
@@ -100,6 +108,8 @@ pub struct AudioBatchApp {
     ogg_mode: OggMode,
     /// Vorbis quality level for OGG Variable.
     ogg_quality: u8,
+    /// Names OGG files `.WAV`, for Gothic.
+    ogg_as_wav: bool,
     /// Compare every written file with what went into its encoder.
     verify_output: bool,
     /// Write files without tags, chapters and FFmpeg's version.
@@ -348,6 +358,8 @@ impl AudioBatchApp {
             normalize_volume: false,
             target_lufs: -14.0,
             target_peak_dbfs: -3.0,
+            limiter: false,
+            limiter_dbtp: -1.5,
             automixer: false,
             automixer_spectral_gate: false,
             automixer_nn_dereverb: false,
@@ -364,6 +376,8 @@ impl AudioBatchApp {
             trim_silence_vad: false,
             vad_fade_in: VadFade::default(),
             vad_fade_out: VadFade::default(),
+            add_silence: false,
+            added_silence: AddedSilence::default(),
             high_pass: false,
             high_pass_hz: 40.0,
             low_pass: false,
@@ -375,6 +389,7 @@ impl AudioBatchApp {
             bitrate_kbps: 128,
             ogg_mode: OggMode::Variable,
             ogg_quality: OggMode::DEFAULT_QUALITY,
+            ogg_as_wav: false,
             verify_output: false,
             strip_metadata: false,
             verify_tally: (0, 0),
@@ -606,19 +621,17 @@ impl AudioBatchApp {
                     std::collections::HashMap::new();
                 let mut keep = Vec::with_capacity(scanned.len());
                 for file in scanned {
-                    let out =
-                        match output_path_for(&file, &input_path, &output_path, opts.output_format)
-                        {
-                            Ok(out) => out,
-                            Err(e) => {
-                                let _ = tx.send(AppMsg::Error(format!(
-                                    "Skipping {}: cannot determine its output path: {}",
-                                    file.display(),
-                                    e
-                                )));
-                                continue;
-                            }
-                        };
+                    let out = match output_path_for(&file, &input_path, &output_path, &opts) {
+                        Ok(out) => out,
+                        Err(e) => {
+                            let _ = tx.send(AppMsg::Error(format!(
+                                "Skipping {}: cannot determine its output path: {}",
+                                file.display(),
+                                e
+                            )));
+                            continue;
+                        }
+                    };
                     // Windows filenames are case-insensitive, so `A.wav` and
                     // `a.wav` collide there too.
                     let key = if cfg!(windows) {
@@ -687,6 +700,13 @@ impl AudioBatchApp {
                                     file.display()
                                 )
                             }
+                            NormResult::Gain { gain_db } => {
+                                format!(
+                                    "Processed (LUFS, gain {:+.1} dB into the limiter): {}",
+                                    gain_db,
+                                    file.display()
+                                )
+                            }
                             NormResult::Peak { gain_db } => {
                                 format!(
                                     "Processed (peak norm, gain {:.1} dB): {}",
@@ -706,14 +726,9 @@ impl AudioBatchApp {
                             }
                         };
                         if measure_ogg {
-                            let kbps = output_path_for(
-                                file,
-                                &input_path,
-                                &output_path,
-                                opts.output_format,
-                            )
-                            .ok()
-                            .and_then(|out| ogg_bitrate_kbps(&out));
+                            let kbps = output_path_for(file, &input_path, &output_path, &opts)
+                                .ok()
+                                .and_then(|out| ogg_bitrate_kbps(&out));
                             if let Some(kbps) = kbps {
                                 msg.push_str(&format!(" ({kbps:.1} kbps)"));
                                 let mut range = ogg_kbps.lock().unwrap_or_else(|e| e.into_inner());
@@ -768,6 +783,10 @@ impl AudioBatchApp {
                 None
             },
             target_peak_dbfs: self.target_peak_dbfs,
+            // Rounded to what the field shows: a dragged slider stops anywhere.
+            limiter_dbtp: self
+                .limiter
+                .then(|| (self.limiter_dbtp * 10.0).round() / 10.0),
             automixer: self.automixer,
             automixer_spectral_gate: self.automixer_spectral_gate,
             automixer_nn_dereverb: self.automixer_nn_dereverb,
@@ -787,6 +806,7 @@ impl AudioBatchApp {
             trim_silence_vad: self.trim_silence_vad && self.vad_available,
             vad_fade_in: self.vad_fade_in,
             vad_fade_out: self.vad_fade_out,
+            added_silence: self.add_silence.then_some(self.added_silence),
             // Rounded to what the field shows: a dragged slider stops anywhere.
             high_pass_hz: self.high_pass.then(|| self.high_pass_hz.round()),
             low_pass_hz: self
@@ -797,6 +817,7 @@ impl AudioBatchApp {
             bitrate_kbps: self.bitrate_kbps,
             ogg_mode: self.ogg_mode,
             ogg_quality: self.ogg_quality,
+            ogg_as_wav: self.ogg_as_wav,
             strip_metadata: self.strip_metadata,
             verify_output: self.verify_output,
             log: Some(self.sender.clone()),
@@ -1110,6 +1131,11 @@ impl AudioBatchApp {
             self.ogg_mode,
             self.ogg_quality,
         );
+        let format = if self.output_format == OutputFormat::Ogg && self.ogg_as_wav {
+            format!("{format} as .WAV")
+        } else {
+            format
+        };
         // Only a forced rate is worth the room, and Opus ignores the setting.
         if self.output_sample_rate.hz().is_some() && self.output_format != OutputFormat::Opus {
             format!("{format}, {}", self.output_sample_rate.label())
@@ -1192,12 +1218,20 @@ impl AudioBatchApp {
             "no normalization".to_owned()
         });
 
+        if self.limiter {
+            parts.push(format!("limiter {:.1} dBTP", self.limiter_dbtp));
+        }
+
         if self.trim_silence {
             parts.push(if self.trim_silence_vad && self.vad_available {
                 "trim silence (VAD)".to_owned()
             } else {
                 "trim silence".to_owned()
             });
+        }
+
+        if self.add_silence {
+            parts.push(format!("add {} silence", self.added_silence.label()));
         }
 
         if self.automixer {
@@ -1487,6 +1521,16 @@ impl AudioBatchApp {
                 });
             }
 
+            if ogg {
+                ui.add_space(11.0);
+                widgets::check(ui, &mut self.ogg_as_wav, "Save as .WAV (Gothic)");
+                indented_hint(
+                    ui,
+                    "Gives the finished OGG file the extension .WAV, as Gothic expects. The \
+                     content and the size stay the same. Set Sample rate to 44.1 kHz for it.",
+                );
+            }
+
             if self.output_format == OutputFormat::AdpcmWav {
                 ui.add_space(9.0);
                 widgets::hint(ui, "Suggested for video game voice-over");
@@ -1702,6 +1746,44 @@ impl AudioBatchApp {
             } else {
                 ui.add_space(6.0);
                 widgets::notice(ui, &vad::unavailable_reason());
+            }
+        });
+
+        // A card of its own: it does not depend on the trim above.
+        ui.add_space(12.0);
+        self.ui_added_silence(ui);
+    }
+
+    // -----------------------------------------------------------------------
+
+    /// Silence added to every file as the last step before encoding.
+    fn ui_added_silence(&mut self, ui: &mut egui::Ui) {
+        let w = label_col(
+            ui,
+            &["At each end"],
+            egui::FontId::new(12.5, egui::FontFamily::Proportional),
+        );
+        widgets::card(ui, |ui| {
+            ui.horizontal(|ui| {
+                widgets::check(ui, &mut self.add_silence, "Add silence");
+                ui.label(RichText::new("start and end").size(11.5).color(theme::TXT3));
+            });
+            indented_hint(
+                ui,
+                "Adds the same length of silence before and after every file, as the last step. \
+                 Works with or without Trim silence, and comes on top of what the trim keeps.",
+            );
+            if self.add_silence {
+                ui.add_space(11.0);
+                combo_row(
+                    ui,
+                    "At each end",
+                    w,
+                    "added_silence",
+                    &mut self.added_silence,
+                    AddedSilence::all(),
+                    AddedSilence::label,
+                );
             }
         });
     }
@@ -2051,6 +2133,39 @@ impl AudioBatchApp {
                     );
                 }
             });
+        });
+
+        ui.add_space(12.0);
+
+        // Outside the block above: that switch is the normalization's, and the
+        // limiter also works without it.
+        widgets::card(ui, |ui| {
+            let w = label_col(
+                ui,
+                &["Ceiling (dBTP)"],
+                egui::FontId::new(12.5, egui::FontFamily::Proportional),
+            );
+            ui.horizontal(|ui| {
+                widgets::check(ui, &mut self.limiter, "Limiter");
+                ui.label(RichText::new("true peak").size(11.5).color(theme::TXT3));
+            });
+            indented_hint(
+                ui,
+                "Turns down only the peaks that go over the ceiling. Works with or without the normalization above. MP3, OGG and Opus can \
+                 raise peaks slightly when encoding.",
+            );
+            if self.limiter {
+                ui.add_space(11.0);
+                slider_row(
+                    ui,
+                    "Ceiling (dBTP)",
+                    w,
+                    &mut self.limiter_dbtp,
+                    LIMITER_DBTP,
+                    1,
+                    "",
+                );
+            }
         });
     }
 
@@ -2750,6 +2865,7 @@ mod tests {
         let ProcessingOptions {
             target_lufs,
             target_peak_dbfs,
+            limiter_dbtp,
             automixer,
             automixer_spectral_gate,
             automixer_nn_dereverb,
@@ -2766,6 +2882,7 @@ mod tests {
             trim_silence_vad,
             vad_fade_in,
             vad_fade_out,
+            added_silence,
             high_pass_hz,
             low_pass_hz,
             output_format,
@@ -2773,6 +2890,7 @@ mod tests {
             bitrate_kbps,
             ogg_mode,
             ogg_quality,
+            ogg_as_wav,
             strip_metadata,
             verify_output,
             log: _, // wired to the live UI channel, deliberately None by default
@@ -2781,6 +2899,7 @@ mod tests {
         let d = ProcessingOptions::default();
         assert_eq!(target_lufs, d.target_lufs);
         assert_eq!(target_peak_dbfs, d.target_peak_dbfs);
+        assert_eq!(limiter_dbtp, d.limiter_dbtp);
         assert_eq!(automixer, d.automixer);
         assert_eq!(automixer_spectral_gate, d.automixer_spectral_gate);
         assert_eq!(automixer_nn_dereverb, d.automixer_nn_dereverb);
@@ -2803,11 +2922,13 @@ mod tests {
         assert_eq!(trim_silence_vad, d.trim_silence_vad);
         assert_eq!(vad_fade_in, d.vad_fade_in);
         assert_eq!(vad_fade_out, d.vad_fade_out);
+        assert_eq!(added_silence, d.added_silence);
         assert_eq!(output_format, d.output_format);
         assert_eq!(output_sample_rate, d.output_sample_rate);
         assert_eq!(bitrate_kbps, d.bitrate_kbps);
         assert_eq!(ogg_mode, d.ogg_mode);
         assert_eq!(ogg_quality, d.ogg_quality);
+        assert_eq!(ogg_as_wav, d.ogg_as_wav);
         assert_eq!(high_pass_hz, d.high_pass_hz);
         assert_eq!(low_pass_hz, d.low_pass_hz);
         assert_eq!(strip_metadata, d.strip_metadata);
@@ -2823,6 +2944,35 @@ mod tests {
         let opts = app.processing_options();
         assert_eq!(opts.vad_fade_in, VadFade::Ms5);
         assert_eq!(opts.vad_fade_out, VadFade::Ms100);
+    }
+
+    #[test]
+    fn the_limiter_reaches_the_pipeline_without_the_normalization_and_rounded() {
+        let mut app = test_app();
+        app.limiter_dbtp = -0.6812;
+        assert_eq!(app.processing_options().limiter_dbtp, None);
+        assert!(!app.recipe().contains("limiter"));
+
+        app.limiter = true;
+        for normalize in [false, true] {
+            app.normalize_volume = normalize;
+            let opts = app.processing_options();
+            assert_eq!(opts.target_lufs.is_some(), normalize);
+            assert_eq!(opts.limiter_dbtp, Some(-0.7));
+            assert!(app.recipe().contains("limiter -0.7 dBTP"));
+        }
+    }
+
+    #[test]
+    fn added_silence_reaches_the_pipeline_only_when_it_is_on() {
+        let mut app = test_app();
+        app.added_silence = AddedSilence::Ms50;
+        assert_eq!(app.processing_options().added_silence, None);
+
+        app.add_silence = true;
+        assert!(!app.trim_silence, "it must not need the trim");
+        let opts = app.processing_options();
+        assert_eq!(opts.added_silence, Some(AddedSilence::Ms50));
     }
 
     #[test]

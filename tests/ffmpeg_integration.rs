@@ -88,7 +88,7 @@ fn get_file_stats_standard_pass_succeeds_at_5s() {
     let path = dir.path().join("tone5s.wav");
     write_sine_wav(&path, 5.0, 44100, 440.0, 0.5);
 
-    let stats = get_file_stats(&path, &ffmpeg_path(), -16.0, None).expect("ffmpeg ok");
+    let stats = get_file_stats(&path, &ffmpeg_path(), -16.0, -1.5, None).expect("ffmpeg ok");
     assert!(stats.is_some(), "expected Some(stats) for a 5s tone");
 }
 
@@ -102,7 +102,8 @@ fn get_file_stats_padded_succeeds_on_short_clip() {
     let path = dir.path().join("short1_5s.wav");
     write_sine_wav(&path, 1.5, 44100, 440.0, 0.5);
 
-    let stats = get_file_stats_padded(&path, &ffmpeg_path(), -16.0, 5.0, None).expect("ffmpeg ok");
+    let stats =
+        get_file_stats_padded(&path, &ffmpeg_path(), -16.0, -1.5, 5.0, None).expect("ffmpeg ok");
     assert!(
         stats.is_some(),
         "expected Some(stats) with padding on a 1.5s tone"
@@ -201,6 +202,7 @@ fn norm_result_matches_decision_table_at_boundary_durations() {
         let (actual, mode) = match result {
             NormResult::Standard { mode } => ("Standard", mode),
             NormResult::Padded { mode } => ("Padded", mode),
+            NormResult::Gain { .. } => ("Gain", None),
             NormResult::Peak { .. } => ("Peak", None),
             NormResult::Skipped => ("Skipped", None),
             NormResult::Off => ("Off", None),

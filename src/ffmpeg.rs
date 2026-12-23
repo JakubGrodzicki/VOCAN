@@ -299,15 +299,50 @@ pub fn measure_lufs(input: &Path, ffmpeg: &Path) -> Result<Option<f32>> {
     }
 }
 
+/// Numbers the samples from zero without gaps, whatever timestamps they had. The
+/// audio passes through unchanged. `round` because the division can come out a
+/// hair under a whole number, and the result would be cut down to one less.
+pub const RESTAMP_FILTER: &str = "asetpts=round(N/SR/TB)";
+
+/// The true-peak target of the normalization when the limiter is off.
+pub const LOUDNORM_TP: f32 = -1.5;
+
+/// How much audio FFmpeg says it wrote, in seconds: the last `time=` of its
+/// progress report.
+fn processed_secs(stderr: &str) -> Option<f64> {
+    let (_, rest) = stderr.rsplit_once("time=")?;
+    let mut parts = rest.split_whitespace().next()?.split(':');
+    let mut next = || {
+        parts
+            .next()?
+            .parse::<f64>()
+            .ok()
+            .filter(|v| v.is_sign_positive())
+    };
+    Some(next()? * 3600.0 + next()? * 60.0 + next()?)
+}
+
+/// The statistics in a pass-1 `stderr`, or `None` when the loudness is not usable.
+fn pass1_stats(stderr: &str, target_tp: f32) -> Result<Option<LoudnormStats>> {
+    let mut stats = extract_loudnorm_stats(stderr)?;
+    stats.target_tp = target_tp;
+    stats.secs = processed_secs(stderr);
+    match stats.input_i.parse::<f32>() {
+        Ok(val) if val.is_finite() && val >= -99.0 => Ok(Some(stats)),
+        _ => Ok(None),
+    }
+}
+
 /// Normalization Pass 1 (standard, no padding).
 pub fn get_file_stats(
     input: &Path,
     ffmpeg: &Path,
     target_lufs: f32,
+    target_tp: f32,
     prefix: Option<&str>,
 ) -> Result<Option<LoudnormStats>> {
     let loudnorm = format!(
-        "loudnorm=I={target}:TP=-1.5:LRA=1.0:print_format=json",
+        "loudnorm=I={target}:TP={target_tp}:LRA=1.0:print_format=json",
         target = target_lufs
     );
     let filter = match prefix {
@@ -325,12 +360,7 @@ pub fn get_file_stats(
     if !output.status.success() {
         return Err(ffmpeg_failed("loudnorm analysis (pass 1)", &stderr_str));
     }
-    let stats = extract_loudnorm_stats(&stderr_str)?;
-
-    match stats.input_i.parse::<f32>() {
-        Ok(val) if val.is_finite() && val >= -99.0 => Ok(Some(stats)),
-        _ => Ok(None),
-    }
+    pass1_stats(&stderr_str, target_tp)
 }
 
 /// Normalization Pass 1 with silence padding — for files ~1-3s.
@@ -338,11 +368,12 @@ pub fn get_file_stats_padded(
     input: &Path,
     ffmpeg: &Path,
     target_lufs: f32,
+    target_tp: f32,
     pad_to_secs: f32,
     prefix: Option<&str>,
 ) -> Result<Option<LoudnormStats>> {
     let loudnorm = format!(
-        "loudnorm=I={target}:TP=-1.5:LRA=1.0:print_format=json",
+        "loudnorm=I={target}:TP={target_tp}:LRA=1.0:print_format=json",
         target = target_lufs
     );
     let pad_chain = format!(
@@ -368,12 +399,7 @@ pub fn get_file_stats_padded(
             &stderr_str,
         ));
     }
-    let stats = extract_loudnorm_stats(&stderr_str)?;
-
-    match stats.input_i.parse::<f32>() {
-        Ok(val) if val.is_finite() && val >= -99.0 => Ok(Some(stats)),
-        _ => Ok(None),
-    }
+    pass1_stats(&stderr_str, target_tp)
 }
 
 /// Measures the file's peak level (dBFS) using the `volumedetect` filter.
@@ -437,16 +463,21 @@ pub fn apply_loudnorm_pass2(
 /// Files under 3 s get one constant gain either way. `print_format=json` makes
 /// the filter report which mode it used; [`extract_normalization_type`] reads it
 /// back from the encode's stderr for the log.
+///
+/// [`RESTAMP_FILTER`] follows directly: in its dynamic mode `loudnorm` leaves a
+/// gap of up to 100 ms in the timestamps some 3 s before the end, and a cut made
+/// by time behind it (the Silero VAD trim) would take that much off the take.
 pub fn loudnorm_pass2_filter(
     target_lufs: f32,
     stats: &LoudnormStats,
     prefix: Option<&str>,
 ) -> String {
     let loudnorm = format!(
-        "loudnorm=I={lufs}:TP=-1.5:LRA=1.0:\
+        "loudnorm=I={lufs}:TP={tp}:LRA=1.0:\
          measured_I={mi}:measured_LRA={mlra}:measured_TP={mtp}:\
-         measured_thresh={mt}:offset={off}:linear=true:print_format=json",
+         measured_thresh={mt}:offset={off}:linear=true:print_format=json,{RESTAMP_FILTER}",
         lufs = target_lufs,
+        tp = stats.target_tp,
         mi = stats.input_i,
         mlra = stats.input_lra,
         mtp = stats.input_tp,
@@ -550,6 +581,21 @@ size=N/A time=00:00:05.00 bitrate=N/A speed=  42x
         assert!(err.contains("Error while filtering"), "got: {err}");
         assert!(!err.contains("input_i"), "got: {err}");
         assert!(!err.contains("Parsed_loudnorm"), "got: {err}");
+    }
+
+    #[test]
+    fn the_length_is_read_from_the_last_progress_report() {
+        let stderr = "size=N/A time=00:00:01.00 speed=2x\rsize=N/A time=00:01:02.53 speed=9x";
+        assert_eq!(processed_secs(stderr), Some(62.53));
+        for bad in ["", "size=N/A time=N/A speed=1x", "time=-00:00:00.02 "] {
+            assert_eq!(processed_secs(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn pass_2_uses_the_true_peak_target_pass_1_was_measured_with() {
+        let stats = pass1_stats(SAMPLE_STDERR, -2.3).unwrap().unwrap();
+        assert!(loudnorm_pass2_filter(-16.0, &stats, None).contains(":TP=-2.3:"));
     }
 
     #[test]

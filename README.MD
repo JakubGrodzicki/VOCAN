@@ -33,6 +33,19 @@ A loudness measurement fails when the file is silent or has very little signal.
 
 The log names the mode `loudnorm` reported for every file, for example `Processed (LUFS, dynamic)`. With normalization switched off, the log says `Converted (normalization off)`.
 
+### Limiter (optional)
+
+A true-peak limiter, for every file. Select the **Limiter** checkbox, at the bottom of the **Loudness** section, and set the ceiling: −3.0 to 0.0 dBTP, in steps of 0.1. It does not depend on the switch of that section, which only controls the normalization, and works with the Automixer on or off. It only turns down the peaks that go over the ceiling; a file that stays under it does not change.
+
+With normalization on, the two work together:
+
+- `loudnorm` uses the ceiling of the limiter as its true-peak target, instead of −1.5 dBTP.
+- A file shorter than 3 seconds gets the full gain to the target LUFS, and the limiter catches the peaks. Without the limiter, `loudnorm` gives such a file less gain when a peak is in the way, and the file ends up quieter than the target. The log says `Processed (LUFS, gain … dB into the limiter)`. A file with very high peaks can still end up a little under the target, because the limiter takes some loudness away.
+
+With the limiter off, `loudnorm` keeps its own limit of −1.5 dBTP.
+
+MP3, OGG and Opus change the waveform when they encode, so the peaks of the finished file can be slightly over the ceiling. Leave some room for them, for example −1.5 dBTP. **Verify output** reports the peak of every file.
+
 ### Silence trimming (optional)
 
 VOCAN can cut the dead air off the front and the back of every take. Select the **Trim silence** checkbox, in the **Files** section.
@@ -79,6 +92,14 @@ The **Silence below** and **Keep** settings do not apply in this mode. The thres
 
 The mode needs the model file `silero_vad.onnx`, which the setup scripts download. If the file is missing, the checkbox is disabled and a hint tells you to run the setup script again. It also costs one extra FFmpeg process per file (two for a very quiet file). See "Silero VAD speech detection" in Technical Details.
 
+### Add silence (optional)
+
+VOCAN can add silence before and after every file: 150, 125, 100 or 50 ms at each end. Select the **Add silence** checkbox, in the **Files** section.
+
+This option does not depend on **Trim silence** or on Silero VAD. It is the last step before encoding, so the silence comes on top of whatever is already at the ends of the file. For example, Silero VAD keeps 150 ms of the recording around the speech; with 125 ms added, the speech starts about 275 ms into the file. To get only the added silence after a threshold trim, set **Keep** to Tight.
+
+The added silence is digital zero. It does not affect the loudness normalization and costs no extra FFmpeg process. ADPCM is written in whole blocks, so an ADPCM file can end with a little more silence than you chose. If the trim leaves nothing of a file, VOCAN still reports an error and does not write a file of pure silence.
+
 ### High pass and low pass (optional)
 
 Two filters in the **Files** section. Like the trim, they apply to every file, with the Automixer on or off, and launch no extra process.
@@ -120,6 +141,16 @@ Every format is written mono. VOCAN downmixes a stereo source by averaging its c
 By default, every file keeps the sample rate of its source. To give all files the same rate, set **Sample rate**, under the output format, to 48, 44.1 or 32 kHz. This works for every format except Opus, which is always 48 kHz.
 
 VOCAN converts the rate last, after the filters, the normalization and the trim, so the setting does not change how they work. A lower rate removes the highest frequencies: at 32 kHz, nothing above 16 kHz is left. A rate higher than the source's makes PCM and FLAC files larger and does not improve the sound.
+
+### OGG files for Gothic (optional)
+
+Gothic plays small speech files that are OGG Vorbis inside but have the extension `.WAV`. To write them, select the OGG Vorbis format and then the **Save as .WAV (Gothic)** checkbox under it. VOCAN converts each source once and gives the OGG file that name. The content and the size are the same as those of the `.ogg` file. Set **Sample rate** to 44.1 kHz. **Variable** at q3 gives about 80 kbps.
+
+Many audio programs go by the extension and cannot open such a file, or read it as a normal WAV. Keep your original files.
+
+VOCAN checks the timestamps in every OGG file it writes, with or without this option. When they do not match the audio, players built on libvorbis, such as Audacity, skip a few milliseconds about one second into the file, which is heard as a click. Other players do not, so the fault is easy to miss. VOCAN corrects a constant error without encoding again and says so in the log. If the timestamps contradict each other, the file fails with an error.
+
+This applies to the files VOCAN writes. It can also read a faulty OGG file and write a correct one, but that encodes the audio a second time and lowers its quality. Convert from the original recording where you can.
 
 ### Remove metadata (optional)
 
@@ -279,12 +310,13 @@ Do these steps to process a folder of audio files:
 1. Start the application.
 2. Set the source folder and the output folder.
 3. To measure the average loudness of the source files, click **Analyze folder loudness...**. To apply this value as the target, click **Set as target**.
-4. To enable loudness normalization, select the **Normalize volume** checkbox. Set the target LUFS value and the target peak dBFS value. VOCAN uses the target peak value only as a fallback, when the LUFS measurement fails.
-5. Select an output format. If you select MP3, OGG or Opus, also set the bitrate. To give every file the same sample rate, set **Sample rate**.
+4. To enable loudness normalization, select the **Normalize volume** checkbox. Set the target LUFS value and the target peak dBFS value. VOCAN uses the target peak value only as a fallback, when the LUFS measurement fails. To keep the peaks of every file under a ceiling, select **Limiter** and set the ceiling. It works with or without the normalization.
+5. Select an output format. If you select MP3, OGG or Opus, also set the bitrate. To give every file the same sample rate, set **Sample rate**. For Gothic, select OGG Vorbis and **Save as .WAV (Gothic)**.
 6. To cut the silence off the start and the end of every take, select the **Trim silence** checkbox. This option sits in the **Files** section, with the other settings that apply to every file. It works on its own — you do not need to enable the Automixer for it. Then set:
    - **Silence below**: what counts as silence. Safe (−60 dB), Recommended (−45 dB), Hard (−32 dB), or MAX (−21 dB). If the trim seems to do nothing, your recordings are noisier than the preset expects — move one step up.
    - **Keep**: how much of the original silence stays at each end. Tight (0 ms), Short (0.25 s), Medium (0.5 s), or Long (1 s).
    - **Detect speech with Silero VAD**: instead of a volume threshold, find the speech with a model. VOCAN keeps 150 ms before the first sound leading into the speech and 150 ms after the last speech, with fades at the edges, and does not trim or fade a file with no speech. This mode replaces **Silence below** and **Keep**. **Fade in** and **Fade out** set the length of each fade (100, 75, 50, 25 or 5 ms; default 75 ms). It is disabled, with a hint, when the model file is missing. Run the setup script again to download it.
+   To add silence before and after every file, select **Add silence** in the same section and choose the length. It works with or without the trim.
    To filter every file, select **High pass** or **Low pass** in the same section and set the cutoff.
    To write files without tags, select **Remove metadata** under the output format.
    To check every written file, select **Verify output** in the same place.
@@ -353,8 +385,10 @@ VOCAN runs the Rust chain at the **source sample rate**. Two steps are the excep
    - A compressor. The threshold is about −12 dBFS. The ratio is 4:1. The attack time is 5 ms. The release time is 80 ms. The makeup gain is 4 dB (`makeup=1.585`: FFmpeg reads `makeup` as a linear factor, not in dB). A full-scale peak leaves the compressor at about −5 dBFS, so the chain does not clip even without normalization.
    - The **silence trim**, if it is on. It comes last in this chain, so the threshold judges the signal after every cleaning step has finished with it. See "Silence trimming" below.
 8. **Normalization**: VOCAN uses the two-pass EBU R128 method (`loudnorm`), with padding for short files, or peak normalization. For speech of 3 seconds or more this is usually `loudnorm`'s dynamic mode; see "Loudness normalization" in Features and "Loudness normalization fallback" below. VOCAN measures the pass-1 stats on the processed temporary WAV file. This method keeps the pass-1 measurement and the pass-2 normalization on the same signal.
-9. **Silero VAD cut**: if speech detection is on, VOCAN detects the speech on the output of the normalization chain and appends the cut behind it. See "Silero VAD speech detection" below.
-10. **Encoding**: VOCAN writes the file in the format that you selected, in mono. VOCAN restores the original sample rate, or converts to the one set in **Sample rate** (Opus is always 48 kHz).
+9. **Limiter**: if it is on, VOCAN brings the audio to the output sample rate, then runs `alimiter` at 192 kHz, where the highest sample is practically the true peak. The attack is 1 ms, with the same look-ahead, and the release 50 ms. A shorter attack is possible, but the converted file then goes over the ceiling (by 0.6 to 0.8 dB on speech with 0.1 ms).
+10. **Silero VAD cut**: if speech detection is on, VOCAN detects the speech on the output of the normalization chain and appends the cut behind it. See "Silero VAD speech detection" below.
+11. **Added silence**: if **Add silence** is on, VOCAN appends `adelay` and `apad` behind everything else. An `astats` filter in front of them counts the samples, so that a file the trim left empty is still reported.
+12. **Encoding**: VOCAN writes the file in the format that you selected, in mono. VOCAN restores the original sample rate, or converts to the one set in **Sample rate** (Opus is always 48 kHz).
 
 ### Silence trimming
 
@@ -454,7 +488,7 @@ When Automixer is off, FFmpeg processes the file directly. FFmpeg downmixes the 
 | Shorter than 3 seconds | Two-pass EBU R128, with silence padding to at least 5 seconds for the measurement. One constant gain |
 | Last resort | Peak normalization, to the target peak dBFS. The default target is −3 dBFS. The gain cannot exceed 40 dB. |
 
-VOCAN always uses the padded method for files shorter than 3 seconds. This method gives the FFmpeg `loudnorm` filter enough time to measure the EBU R128 loudness. In pass 2, `loudnorm` uses that measurement only when the file fits its linear mode; otherwise it measures the short file itself and applies one gain, limited so that the highest sample stays under the −1.5 dB peak target.
+VOCAN always uses the padded method for files shorter than 3 seconds. This method gives the FFmpeg `loudnorm` filter enough time to measure the EBU R128 loudness. In pass 2, `loudnorm` uses that measurement only when the file fits its linear mode; otherwise it measures the short file itself and applies one gain, limited so that the highest sample stays under the −1.5 dB peak target. With the limiter on, VOCAN applies the gain itself for these files; see "Limiter" in Features.
 
 The `loudnorm` filter has a silence gate at −70 LUFS. This gate excludes silence from the measurement. Pass 2 always normalizes the original file, without padding.
 
@@ -462,7 +496,7 @@ The `loudnorm` filter has a silence gate at −70 LUFS. This gate excludes silen
 
 VOCAN writes all log messages to the graphical interface. If FFmpeg fails, VOCAN captures the end of the FFmpeg error output (the last 600 characters, where FFmpeg states the reason, with the `loudnorm` summary taken out) and adds it to the log message.
 
-For every finished file, the log says how it was normalized: `Processed (LUFS, dynamic)` or `Processed (LUFS, linear)`, with `measured with padding` for short files, `Processed (peak norm, gain … dB)`, `Converted (normalization off)`, or `Converted without normalization` with the reason when nothing usable could be measured. If one file causes a panic, VOCAN catches the panic and logs it. The panic does not stop the worker pool.
+For every finished file, the log says how it was normalized: `Processed (LUFS, dynamic)` or `Processed (LUFS, linear)`, with `measured with padding` for short files, `Processed (LUFS, gain … dB into the limiter)` for short files with the limiter on, `Processed (peak norm, gain … dB)`, `Converted (normalization off)`, or `Converted without normalization` with the reason when nothing usable could be measured. If one file causes a panic, VOCAN catches the panic and logs it. The panic does not stop the worker pool.
 
 VOCAN uses the `tempfile` crate to manage temporary files. VOCAN deletes these files automatically. VOCAN also deletes the DeepFilterNet3 output folder after each run.
 

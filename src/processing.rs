@@ -6,9 +6,10 @@ use std::process::{Command, Stdio};
 use crate::audio_effects;
 use crate::ffmpeg::{
     extract_normalization_type, ffmpeg_cmd, get_file_stats, get_file_stats_padded,
-    loudnorm_pass2_filter, measure_peak_dbfs, probe_input,
+    loudnorm_pass2_filter, measure_peak_dbfs, probe_input, LOUDNORM_TP, RESTAMP_FILTER,
 };
 use crate::memory;
+use crate::ogg::{self, Timestamps};
 use crate::proc::{self, output_supervised};
 use crate::types::{
     AppMsg, LoudnormStats, NormResult, OggMode, OutputFormat, ProcessingOptions, SilencePad,
@@ -280,6 +281,79 @@ fn vad_trim_chain(
     Ok(vad::trim_filter(&plan, detection.total_secs))
 }
 
+/// The sample rate `opts` writes for a source at `source_sr`.
+fn output_rate(opts: &ProcessingOptions, source_sr: u32) -> u32 {
+    match opts.output_format {
+        OutputFormat::Opus => 48_000,
+        _ => opts.output_sample_rate.hz().unwrap_or(source_sr),
+    }
+}
+
+/// The true-peak limiter, or `None` when the option is off. Goes behind the
+/// normalization and in front of the Silero VAD cut and the added silence.
+///
+/// `alimiter` holds the highest *sample* at the limit. At 192 kHz that is the true
+/// peak as well, so it runs there. The stream is brought to the output rate
+/// `out_rate` first: whatever that conversion takes away would otherwise go after
+/// the limiter and let peaks grow back past the ceiling.
+///
+/// `attack=1` is the fastest that works. At the filter's minimum, 0.1 ms, the
+/// gain moves so abruptly that converting back to the output rate overshoots, and
+/// speech came out 0.6 to 0.8 dB over the ceiling; at 1 ms it is on it. The filter
+/// looks ahead by the attack time, so nothing gets through before it reacts.
+/// `level=false` switches off its make-up gain, which is on by default.
+///
+/// The look-ahead delays the signal by [`LIMITER_DELAY`] samples. It is taken out
+/// by hand because the filter's own `latency` option is missing from older
+/// FFmpeg versions.
+fn limiter_filter(opts: &ProcessingOptions, out_rate: u32) -> Option<String> {
+    // `+ 0.0` turns a negative zero into a positive one.
+    let limit = opts.limiter_dbtp? + 0.0;
+    Some(format!(
+        "aresample={out_rate},aresample=192000,apad=pad_len={LIMITER_DELAY},alimiter=limit={limit:.1}dB:attack=1:release=50:level=false,atrim=start_sample={LIMITER_DELAY},asetpts=PTS-STARTPTS,aresample={out_rate}"
+    ))
+}
+
+/// Delay of `alimiter` with a 1 ms attack at 192 kHz, in samples.
+const LIMITER_DELAY: u32 = 191;
+
+/// Name of the sample counter in [`added_silence_filter`], as FFmpeg prints it.
+const TAKE_COUNTER: &str = "astats@take";
+
+/// Adds the chosen silence to both ends, or `None` when the option is off.
+///
+/// Has to be the very last filter: behind the trim, so that the trim does not
+/// remove it again, and behind the normalization, so that it is not measured.
+///
+/// `adelay` and `apad` produce their silence even when no audio reaches them, so
+/// a take that the trim cut down to nothing would come out as a valid file of
+/// pure silence. The `astats` in front of them passes the audio through
+/// untouched and reports how much there was; [`nothing_encoded`] reads that.
+fn added_silence_filter(opts: &ProcessingOptions) -> Option<String> {
+    let ms = opts.added_silence?.ms();
+    Some(format!(
+        "{TAKE_COUNTER}=measure_perchannel=none:measure_overall=Number_of_samples,adelay={ms}:all=1,apad=pad_dur={ms}ms"
+    ))
+}
+
+/// Everything that follows the normalization, in order: the limiter, the Silero
+/// VAD cut, the added silence. The limiter does not move the audio in time, so a
+/// cut detected in front of it still lands in the right place.
+///
+/// OGG and Opus files store the timestamps they are given, and the source can
+/// bring faulty ones along (see [`crate::ogg`]), so those formats end with
+/// [`RESTAMP_FILTER`].
+fn tail_filters(
+    opts: &ProcessingOptions,
+    source_sr: u32,
+    vad_cut: Option<String>,
+) -> Option<String> {
+    let limiter = limiter_filter(opts, output_rate(opts, source_sr));
+    let tail = join_filters(join_filters(limiter, vad_cut), added_silence_filter(opts));
+    let stores_timestamps = matches!(opts.output_format, OutputFormat::Ogg | OutputFormat::Opus);
+    join_filters(tail, stores_timestamps.then(|| RESTAMP_FILTER.to_owned()))
+}
+
 /// `chain` with `tail` appended behind it, comma-joined; either may be absent.
 fn join_filters(chain: Option<String>, tail: Option<String>) -> Option<String> {
     match (chain, tail) {
@@ -305,6 +379,9 @@ pub(crate) enum NormDecision {
     Standard(LoudnormStats),
     /// 2-pass EBU R128 stats measured on a silence-padded copy of the input.
     Padded(LoudnormStats),
+    /// One constant gain to the LUFS target, for a file under 3 s with the
+    /// limiter on; see [`leave_peaks_to_limiter`].
+    Gain { gain_db: f32 },
     /// Peak-normalization fallback with the computed gain.
     Peak { gain_db: f32 },
     /// No normalization applied.
@@ -316,7 +393,7 @@ pub(crate) enum NormDecision {
 ///
 /// `standard_stats` is only consulted when `duration >= 3.0` -- below that
 /// threshold the standard (unpadded) pass is never attempted by the caller,
-/// mirroring the real measurement flow (see [`measure_and_decide_normalization`]).
+/// mirroring the real measurement flow (see [`measure_loudness`]).
 fn decide_normalization(
     duration: f32,
     standard_stats: Option<&LoudnormStats>,
@@ -345,14 +422,65 @@ fn decide_normalization(
     }
 }
 
-/// Measures whatever is needed (standard -> padded -> peak, stopping as soon
-/// as one succeeds) and returns the resulting [`NormDecision`]. This is the
-/// only place that shells out to ffmpeg for normalization measurement;
-/// `decide_normalization` itself stays pure and independently testable.
+/// Replaces `loudnorm` with a plain gain for a file under 3 s when the limiter
+/// is on.
+///
+/// `loudnorm` gives such a file one constant gain and has no limiter there: when
+/// the gain would push a peak over the true-peak target it uses less of it, and
+/// the file ends up quieter than asked. With a limiter behind it the full gain can
+/// be applied. Longer files keep `loudnorm`, which rides their level.
+///
+/// Padded statistics only exist for a file under 3 s, or one the trim made too
+/// short to measure. The length in standard statistics is the one after a
+/// threshold trim, which can also be under 3 s.
+fn leave_peaks_to_limiter(decision: NormDecision, target_lufs: f32) -> NormDecision {
+    let stats = match &decision {
+        NormDecision::Padded(stats) => stats,
+        NormDecision::Standard(stats) if stats.secs.is_some_and(|s| s < 3.0) => stats,
+        _ => return decision,
+    };
+    match stats.input_i.parse::<f32>() {
+        Ok(measured) => NormDecision::Gain {
+            gain_db: target_lufs - measured,
+        },
+        Err(_) => decision,
+    }
+}
+
+/// [`measure_loudness`], adjusted to the limiter if it is on: `loudnorm` then
+/// aims at the limiter's ceiling instead of its own, so the two do not disagree.
 fn measure_and_decide_normalization(
     input: &Path,
     ffmpeg: &Path,
     target_lufs: f32,
+    duration: f32,
+    prefix: Option<&str>,
+    opts: &ProcessingOptions,
+) -> NormDecision {
+    let target_tp = opts.limiter_dbtp.unwrap_or(LOUDNORM_TP);
+    let decision = measure_loudness(
+        input,
+        ffmpeg,
+        (target_lufs, target_tp),
+        duration,
+        prefix,
+        opts.target_peak_dbfs,
+        opts.log.as_ref(),
+    );
+    match opts.limiter_dbtp {
+        Some(_) => leave_peaks_to_limiter(decision, target_lufs),
+        None => decision,
+    }
+}
+
+/// Measures whatever is needed (standard -> padded -> peak, stopping as soon
+/// as one succeeds) and returns the resulting [`NormDecision`]. This is the
+/// only place that shells out to ffmpeg for normalization measurement;
+/// `decide_normalization` itself stays pure and independently testable.
+fn measure_loudness(
+    input: &Path,
+    ffmpeg: &Path,
+    (target_lufs, target_tp): (f32, f32),
     duration: f32,
     prefix: Option<&str>,
     target_peak_dbfs: f32,
@@ -389,7 +517,7 @@ fn measure_and_decide_normalization(
 
     let standard_stats = if duration >= 3.0 {
         soften(
-            get_file_stats(input, ffmpeg, target_lufs, prefix),
+            get_file_stats(input, ffmpeg, target_lufs, target_tp, prefix),
             "Standard",
             log,
         )
@@ -412,7 +540,7 @@ fn measure_and_decide_normalization(
 
     let pad_secs = f32::max(5.0, duration + 1.0);
     let padded_stats = soften(
-        get_file_stats_padded(input, ffmpeg, target_lufs, pad_secs, prefix),
+        get_file_stats_padded(input, ffmpeg, target_lufs, target_tp, pad_secs, prefix),
         "Padded",
         log,
     );
@@ -454,8 +582,8 @@ fn apply_norm_decision(
 /// `tail` appended behind the normalization filter, and returns the
 /// corresponding [`NormResult`] for logging.
 ///
-/// The Silero VAD trim is what goes in `tail`: it is cut from the output of the
-/// normalization, so it has to follow it.
+/// `tail` is what [`tail_filters`] returns: everything that has to act on the
+/// normalized signal.
 ///
 /// Every branch explicitly sets `-ar source_sr`, even when the caller's own
 /// pipeline never resampled the signal (in which case this is a no-op, since
@@ -493,7 +621,7 @@ fn norm_filter(decision: &NormDecision, target_lufs: f32, prefix: Option<&str>) 
         NormDecision::Standard(stats) | NormDecision::Padded(stats) => {
             Some(loudnorm_pass2_filter(target_lufs, stats, prefix))
         }
-        NormDecision::Peak { gain_db } => {
+        NormDecision::Gain { gain_db } | NormDecision::Peak { gain_db } => {
             let vol_filter = format!("volume={:.4}dB", gain_db);
             Some(match prefix {
                 Some(p) => format!("{},{}", p, vol_filter),
@@ -510,6 +638,7 @@ fn norm_result(decision: &NormDecision) -> NormResult {
     match decision {
         NormDecision::Standard(_) => NormResult::Standard { mode: None },
         NormDecision::Padded(_) => NormResult::Padded { mode: None },
+        NormDecision::Gain { gain_db } => NormResult::Gain { gain_db: *gain_db },
         NormDecision::Peak { gain_db } => NormResult::Peak { gain_db: *gain_db },
         NormDecision::Skipped => NormResult::Skipped,
     }
@@ -545,6 +674,10 @@ fn add_format_args(cmd: &mut std::process::Command, opts: &ProcessingOptions) {
         match opts.ogg_mode {
             OggMode::Variable => add_vorbis_vbr_args(cmd, opts.ogg_quality),
             OggMode::Constant => add_vorbis_cbr_args(cmd, opts.bitrate_kbps),
+        }
+        if opts.writes_ogg_as_wav() {
+            // Named, or FFmpeg would go by the extension and write a real WAV.
+            cmd.args(["-f", "ogg"]);
         }
     } else if format.needs_bitrate() {
         cmd.args(["-b:a", &format!("{}k", opts.bitrate_kbps)]);
@@ -805,7 +938,16 @@ fn partial_path(output: &Path) -> std::path::PathBuf {
 /// warning. The summary still shows it, as no audio bytes and an end time of
 /// zero. A real file of a few milliseconds looks the same, so the summary only
 /// counts after a level trim, which never leaves less than its 50 ms window.
-fn nothing_encoded(stderr: &str, level_trimmed: bool) -> bool {
+///
+/// With `silence_added` the file is never empty, so what counts is whether any
+/// audio got as far as the silence: FFmpeg prints no sample count when none did.
+/// See [`added_silence_filter`].
+fn nothing_encoded(stderr: &str, level_trimmed: bool, silence_added: bool) -> bool {
+    if silence_added {
+        return !stderr
+            .lines()
+            .any(|l| l.contains(TAKE_COUNTER) && l.contains("Number of samples:"));
+    }
     if stderr.contains("Output file is empty") {
         return true;
     }
@@ -854,16 +996,16 @@ fn level_trim(opts: &ProcessingOptions) -> Option<SilenceThreshold> {
 /// an existing destination on both.
 ///
 /// An encode that produced no audio is a failure too. FFmpeg exits with 0 for
-/// it, and the file it leaves behind is valid and empty. `level_trim` is the
-/// threshold of the level-based trim if one was in the chain: it is the usual
-/// reason nothing is left, and the error names it.
+/// it, and the file it leaves behind is valid and empty. The level-based trim,
+/// if one was in the chain, is the usual reason nothing is left, and the error
+/// names its threshold.
+///
+/// An OGG file also has its timestamps checked before it is published, see
+/// [`check_ogg_timestamps`].
 ///
 /// Returns FFmpeg's stderr, where `loudnorm` reports the mode it used.
-fn run_encode(
-    cmd: &mut Command,
-    output: &Path,
-    level_trim: Option<SilenceThreshold>,
-) -> Result<String> {
+fn run_encode(cmd: &mut Command, output: &Path, opts: &ProcessingOptions) -> Result<String> {
+    let level_trim = level_trim(opts);
     let partial = partial_path(output);
     cmd.arg(&partial);
 
@@ -887,12 +1029,17 @@ fn run_encode(
         ));
     }
     let stderr = String::from_utf8_lossy(&final_output.stderr);
-    if nothing_encoded(&stderr, level_trim.is_some()) {
+    let silence_added = filter_arg(cmd).is_some_and(|f| f.contains(TAKE_COUNTER));
+    if nothing_encoded(&stderr, level_trim.is_some(), silence_added) {
         cleanup();
         return Err(match level_trim {
             Some(threshold) => trimmed_to_nothing(threshold, None),
             None => anyhow!("the file came out with no audio at all"),
         });
+    }
+
+    if opts.output_format == OutputFormat::Ogg {
+        check_ogg_timestamps(&partial, output, opts).inspect_err(|_| cleanup())?;
     }
 
     std::fs::rename(&partial, output).map_err(|e| {
@@ -904,6 +1051,35 @@ fn run_encode(
         )
     })?;
     Ok(String::from_utf8_lossy(&final_output.stderr).into_owned())
+}
+
+/// Checks the timestamps of the OGG file just encoded to `partial`, and corrects
+/// them in place when they are off by a constant. `output` only names the file
+/// in the log.
+///
+/// [`RESTAMP_FILTER`] should leave nothing to correct. This is for the FFmpeg
+/// that does it wrong all the same: VOCAN runs whichever one is installed.
+fn check_ogg_timestamps(partial: &Path, output: &Path, opts: &ProcessingOptions) -> Result<()> {
+    let bytes = std::fs::read(partial).context("cannot read the encoded file back")?;
+    let message = match ogg::check(&bytes)? {
+        Timestamps::Correct => return Ok(()),
+        Timestamps::Repaired { off_by, file } => {
+            std::fs::write(partial, file).context("cannot write the corrected file")?;
+            format!(
+                "the encoder's timestamps were off by {} samples; corrected, the audio is \
+                 unchanged",
+                off_by.abs()
+            )
+        }
+        Timestamps::Unknown => {
+            "[WARNING] the timestamps of the OGG file could not be checked".into()
+        }
+    };
+    if let Some(tx) = &opts.log {
+        let name = output.file_name().unwrap_or_default().to_string_lossy();
+        let _ = tx.send(AppMsg::Log(format!("{name}: {message}")));
+    }
+    Ok(())
 }
 
 /// The `-af` value of a built command.
@@ -1378,8 +1554,7 @@ fn process_with_rust_dsp(
             lufs,
             duration,
             Some(&post_filters),
-            opts.target_peak_dbfs,
-            opts.log.as_ref(),
+            opts,
         );
         // The normalization chain is a string before it is a command, because
         // the speech detection reads the output of exactly this chain.
@@ -1396,7 +1571,7 @@ fn process_with_rust_dsp(
             lufs,
             source_sr,
             Some(&post_filters),
-            vad_cut,
+            tail_filters(opts, source_sr, vad_cut),
         )
     } else {
         // No normalization requested at all -- still must restore the
@@ -1417,8 +1592,8 @@ fn process_with_rust_dsp(
             )?,
             Trim::Off | Trim::Threshold(_) => None,
         };
-        let filter = match vad_cut {
-            Some(cut) => format!("{post_filters},{cut}"),
+        let filter = match tail_filters(opts, source_sr, vad_cut) {
+            Some(tail) => format!("{post_filters},{tail}"),
             None => post_filters,
         };
         cmd.args(["-af", &filter, "-ar", &source_sr.to_string()]);
@@ -1426,7 +1601,7 @@ fn process_with_rust_dsp(
     };
 
     add_format_args(&mut cmd, opts);
-    let stderr = run_encode(&mut cmd, output, level_trim(opts))
+    let stderr = run_encode(&mut cmd, output, opts)
         .map_err(|e| ogg_constant_refusal(opts, Some(source_sr)).unwrap_or(e))?;
     verify_encode(input, &temp_wav_path, &cmd, output, opts, ffmpeg);
 
@@ -1447,12 +1622,12 @@ pub fn output_path_for(
     input: &Path,
     input_base: &Path,
     output_base: &Path,
-    format: OutputFormat,
+    opts: &ProcessingOptions,
 ) -> Result<std::path::PathBuf> {
     let rel_path = input.strip_prefix(input_base)?;
     Ok(output_base
         .join(rel_path)
-        .with_extension(format.extension()))
+        .with_extension(opts.output_extension()))
 }
 
 pub fn process_single_file(
@@ -1462,7 +1637,7 @@ pub fn process_single_file(
     opts: &ProcessingOptions,
     ffmpeg: &Path,
 ) -> Result<NormResult> {
-    let output = output_path_for(input, input_base, output_base, opts.output_format)?;
+    let output = output_path_for(input, input_base, output_base, opts)?;
 
     if let Some(parent) = output.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1529,15 +1704,8 @@ pub fn process_single_file(
         // comes back -inf or unparseable -- which is exactly what too-short
         // material produces -- the padded pass behind it catches the file.
         let duration = probed_duration.unwrap_or(0.0);
-        let decision = measure_and_decide_normalization(
-            input,
-            ffmpeg,
-            lufs,
-            duration,
-            trim_prefix,
-            opts.target_peak_dbfs,
-            opts.log.as_ref(),
-        );
+        let decision =
+            measure_and_decide_normalization(input, ffmpeg, lufs, duration, trim_prefix, opts);
         // The chain as a string first: the speech detection reads its output.
         let chain = norm_filter(&decision, lufs, trim_prefix);
         let vad_cut = match &trim {
@@ -1546,7 +1714,8 @@ pub fn process_single_file(
             }
             Trim::Off | Trim::Threshold(_) => None,
         };
-        apply_norm_decision_then(&mut cmd, &decision, lufs, source_sr, trim_prefix, vad_cut)
+        let tail = tail_filters(opts, source_sr, vad_cut);
+        apply_norm_decision_then(&mut cmd, &decision, lufs, source_sr, trim_prefix, tail)
     } else {
         // No normalization to hang the filter off, so the trim is the only
         // thing in `-af`. Still no `-ar`: this path never resampled, so there
@@ -1554,23 +1723,29 @@ pub fn process_single_file(
         //
         // Nothing is normalized, so the model hears the file as it is, or as
         // the high and low pass leave it.
-        let cut = match &trim {
-            Trim::Threshold(_) => prefix_owned.clone(),
-            Trim::Vad(model) => join_filters(
-                mono.clone(),
-                vad_trim_chain(
-                    input,
-                    input,
-                    model,
-                    filters.as_ref().and(mono.as_deref()),
-                    ffmpeg,
-                    opts,
-                )?,
-            ),
-            Trim::Off => mono.clone(),
+        let vad_cut = match &trim {
+            Trim::Vad(model) => vad_trim_chain(
+                input,
+                input,
+                model,
+                filters.as_ref().and(mono.as_deref()),
+                ffmpeg,
+                opts,
+            )?,
+            Trim::Off | Trim::Threshold(_) => None,
         };
-        if let Some(cut) = cut {
-            cmd.args(["-af", &cut]);
+        // Only the limiter has to know the source rate here, so only it pays
+        // for the probe, and not when the output rate is fixed anyway.
+        let rate_is_fixed =
+            opts.output_format == OutputFormat::Opus || opts.output_sample_rate.hz().is_some();
+        let source_sr = if opts.limiter_dbtp.is_some() && !rate_is_fixed {
+            probe_input(input, ffmpeg).0.unwrap_or(44100)
+        } else {
+            44100
+        };
+        let tail = tail_filters(opts, source_sr, vad_cut);
+        if let Some(chain) = join_filters(prefix_owned.clone(), tail) {
+            cmd.args(["-af", &chain]);
         }
         NormResult::Off
     };
@@ -1580,7 +1755,7 @@ pub fn process_single_file(
     // OGG Constant encode it is probed here, to tell a libvorbis limit apart
     // from any other failure (a failure path, so the process costs nothing on
     // a run that works).
-    let stderr = run_encode(&mut cmd, &output, level_trim(opts)).map_err(|e| {
+    let stderr = run_encode(&mut cmd, &output, opts).map_err(|e| {
         let ogg_constant =
             opts.output_format == OutputFormat::Ogg && opts.ogg_mode == OggMode::Constant;
         let needs_probe = ogg_constant && opts.output_sample_rate.hz().is_none();
@@ -1604,6 +1779,8 @@ mod tests {
             input_lra: "5.0".to_string(),
             input_thresh: "-33.5".to_string(),
             target_offset: "0.5".to_string(),
+            target_tp: LOUDNORM_TP,
+            secs: Some(5.0),
         }
     }
 
@@ -2092,21 +2269,96 @@ mod tests {
         let flac = "[out#0/flac] video:0KiB audio:0KiB\nsize=8KiB time=00:00:00.00 speed=0x";
         let old = "size=0kB time=-577014:32:22.77\nvideo:0kB audio:0kB subtitle:0kB";
         for s in [warned, flac, old] {
-            assert!(nothing_encoded(s, true), "{s}");
+            assert!(nothing_encoded(s, true, false), "{s}");
         }
         // Without the trim a zero end time can be a real file of a few
         // milliseconds; the warning cannot.
-        assert!(nothing_encoded(warned, false));
-        assert!(!nothing_encoded(flac, false));
+        assert!(nothing_encoded(warned, false, false));
+        assert!(!nothing_encoded(flac, false, false));
 
         // 50 ms of Vorbis rounds down to 0 KiB and is still audio.
         let short = "video:0KiB audio:0KiB\nsize=4KiB time=00:00:00.05 bitrate=585";
-        assert!(!nothing_encoded(short, true));
+        assert!(!nothing_encoded(short, true, false));
         // Progress starts at zero; only the last line counts.
         let long =
             "size=0KiB time=00:00:00.00\rvideo:0KiB audio:94KiB\nsize=94KiB time=00:00:10.00";
-        assert!(!nothing_encoded(long, true));
-        assert!(!nothing_encoded("", true));
+        assert!(!nothing_encoded(long, true, false));
+        assert!(!nothing_encoded("", true, false));
+    }
+
+    #[test]
+    fn a_file_of_nothing_but_added_silence_counts_as_empty() {
+        let silence_only = "size=      22KiB time=00:00:00.25 bitrate= 708.1kbits/s";
+        let with_take = "[astats@take @ 0001] Overall\n\
+                         [astats@take @ 0001] Number of samples: 88200\n\
+                         size=     194KiB time=00:00:02.25 bitrate= 708.1kbits/s";
+        for level_trimmed in [false, true] {
+            assert!(nothing_encoded(silence_only, level_trimmed, true));
+            assert!(!nothing_encoded(with_take, level_trimmed, true));
+        }
+    }
+
+    #[test]
+    fn the_tail_runs_limiter_then_cut_then_silence() {
+        let none = ProcessingOptions::default();
+        assert_eq!(tail_filters(&none, 48_000, None), None);
+        let opts = ProcessingOptions {
+            limiter_dbtp: Some(-0.7),
+            added_silence: Some(crate::types::AddedSilence::Ms50),
+            ..Default::default()
+        };
+        let tail = tail_filters(&opts, 44_100, Some("CUT".to_owned())).unwrap();
+        assert!(!tail.contains(char::is_whitespace), "{tail}");
+        assert!(tail.starts_with("aresample=44100,aresample=192000,"));
+        let at = |s: &str| tail.find(s).unwrap_or_else(|| panic!("no {s} in {tail}"));
+        assert!(at("alimiter=limit=-0.7dB:") < at("CUT") && at("CUT") < at("adelay"));
+    }
+
+    #[test]
+    fn the_limiter_runs_at_the_rate_that_is_written() {
+        let mut opts = ProcessingOptions {
+            limiter_dbtp: Some(-0.0),
+            output_sample_rate: OutputSampleRate::Hz32000,
+            ..Default::default()
+        };
+        let filter = limiter_filter(&opts, output_rate(&opts, 44_100)).unwrap();
+        assert!(filter.ends_with(",aresample=32000"), "{filter}");
+        assert!(filter.contains("limit=0.0dB"), "{filter}");
+        opts.output_format = OutputFormat::Opus;
+        assert_eq!(output_rate(&opts, 44_100), 48_000);
+    }
+
+    #[test]
+    fn only_a_short_file_trades_loudnorm_for_a_plain_gain() {
+        let with_secs = |secs| LoudnormStats { secs, ..stats() };
+        let gain = NormDecision::Gain { gain_db: 7.5 };
+        let decide = |d| leave_peaks_to_limiter(d, -16.0);
+        // Padded: the length is that of the padding, and says nothing.
+        assert_eq!(decide(NormDecision::Padded(with_secs(Some(5.0)))), gain);
+        assert_eq!(decide(NormDecision::Standard(with_secs(Some(2.4)))), gain);
+        for secs in [None, Some(3.5)] {
+            let long = || NormDecision::Standard(with_secs(secs));
+            assert_eq!(decide(long()), long());
+        }
+        assert_eq!(decide(NormDecision::Skipped), NormDecision::Skipped);
+    }
+
+    #[test]
+    fn added_silence_is_absent_when_off_and_a_single_argument_when_on() {
+        assert_eq!(added_silence_filter(&ProcessingOptions::default()), None);
+        for &silence in crate::types::AddedSilence::all() {
+            let filter = added_silence_filter(&ProcessingOptions {
+                added_silence: Some(silence),
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(!filter.contains(char::is_whitespace), "{filter}");
+            let ms = silence.ms();
+            assert!(
+                filter.ends_with(&format!("adelay={ms}:all=1,apad=pad_dur={ms}ms")),
+                "{filter}"
+            );
+        }
     }
 
     #[test]
@@ -2289,13 +2541,99 @@ mod tests {
     // output_path_for
     // -----------------------------------------------------------------------
 
+    fn writing(output_format: OutputFormat) -> ProcessingOptions {
+        ProcessingOptions {
+            output_format,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ogg_as_wav_changes_the_name_and_pins_the_muxer_for_ogg_only() {
+        for &format in OutputFormat::all() {
+            let opts = ProcessingOptions {
+                ogg_as_wav: true,
+                ..writing(format)
+            };
+            let ogg = format == OutputFormat::Ogg;
+            let out = output_path_for(
+                Path::new("/in/line1.wav"),
+                Path::new("/in"),
+                Path::new("/out"),
+                &opts,
+            )
+            .unwrap();
+            let extension = if ogg { "WAV" } else { format.extension() };
+            assert_eq!(out, Path::new("/out/line1").with_extension(extension));
+
+            let mut cmd = Command::new("ffmpeg");
+            add_format_args(&mut cmd, &opts);
+            let pinned = args_of(&cmd).windows(2).any(|w| w == ["-f", "ogg"]);
+            assert_eq!(pinned, ogg, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn a_faulty_ogg_file_is_corrected_on_disk_or_refused() {
+        use crate::ogg::tests::{file, MODES};
+
+        let dir = tempfile::tempdir().unwrap();
+        let partial = dir.path().join("line1.vocan-partial.ogg");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let opts = ProcessingOptions {
+            log: Some(tx),
+            ..writing(OutputFormat::Ogg)
+        };
+        let run = |bytes: &[u8]| {
+            std::fs::write(&partial, bytes).unwrap();
+            let result = check_ogg_timestamps(&partial, Path::new("line1.ogg"), &opts);
+            let log: Vec<String> = rx
+                .try_iter()
+                .filter_map(|m| match m {
+                    AppMsg::Log(line) => Some(line),
+                    _ => None,
+                })
+                .collect();
+            (result, std::fs::read(&partial).unwrap(), log)
+        };
+
+        let good = file([2048, 3200, 4000], MODES);
+        let (result, on_disk, log) = run(&good);
+        assert!(result.is_ok() && on_disk == good && log.is_empty());
+
+        let (result, on_disk, log) = run(&file([936, 2088, 2888], MODES));
+        assert!(result.is_ok() && on_disk == good);
+        assert!(log[0].starts_with("line1.ogg: ") && log[0].contains("1112"));
+
+        assert!(run(&file([2048, 6499, 7000], MODES)).0.is_err());
+
+        let (result, _, log) = run(b"something else");
+        assert!(result.is_ok() && log[0].contains("[WARNING]"));
+    }
+
+    #[test]
+    fn only_the_formats_that_store_timestamps_end_with_the_restamp() {
+        for &format in OutputFormat::all() {
+            let opts = ProcessingOptions {
+                added_silence: Some(crate::types::AddedSilence::Ms50),
+                ..writing(format)
+            };
+            let tail = tail_filters(&opts, 48_000, None).unwrap();
+            assert_eq!(
+                tail.ends_with(RESTAMP_FILTER),
+                matches!(format, OutputFormat::Ogg | OutputFormat::Opus),
+                "{format:?}: {tail}"
+            );
+        }
+    }
+
     #[test]
     fn output_path_for_mirrors_the_input_tree_and_rewrites_the_extension() {
         let out = output_path_for(
             Path::new("/in/voice/line1.mp3"),
             Path::new("/in"),
             Path::new("/out"),
-            OutputFormat::Flac,
+            &writing(OutputFormat::Flac),
         )
         .unwrap();
         assert_eq!(out, Path::new("/out/voice/line1.flac"));
@@ -2311,14 +2649,14 @@ mod tests {
             Path::new("/in/line1.wav"),
             Path::new("/in"),
             Path::new("/out"),
-            OutputFormat::AdpcmWav,
+            &writing(OutputFormat::AdpcmWav),
         )
         .unwrap();
         let b = output_path_for(
             Path::new("/in/line1.mp3"),
             Path::new("/in"),
             Path::new("/out"),
-            OutputFormat::AdpcmWav,
+            &writing(OutputFormat::AdpcmWav),
         )
         .unwrap();
         assert_eq!(a, b, "this is the collision, and it must be detectable");
@@ -2350,7 +2688,7 @@ mod tests {
             Path::new("/elsewhere/line1.wav"),
             Path::new("/in"),
             Path::new("/out"),
-            OutputFormat::AdpcmWav,
+            &writing(OutputFormat::AdpcmWav),
         )
         .is_err());
     }

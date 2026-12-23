@@ -17,7 +17,7 @@ use common::{
 };
 use std::path::Path;
 use vocan::processing::process_single_file;
-use vocan::types::{OutputFormat, ProcessingOptions, SilencePad, SilenceThreshold};
+use vocan::types::{AddedSilence, OutputFormat, ProcessingOptions, SilencePad, SilenceThreshold};
 
 /// Only the fields that differ from the shipped defaults are named here, so
 /// this stays correct when a new option is added. `ProcessingOptions::default()`
@@ -1118,7 +1118,7 @@ fn opus_from_a_stereo_44khz_source_is_48khz_mono_and_on_target() {
         // Without a LUFS target nothing normalizes the level, so only the
         // stream shape is meaningful.
         if let Some(target) = target_lufs {
-            let stats = get_file_stats(&out, &ffmpeg_path(), target, None)
+            let stats = get_file_stats(&out, &ffmpeg_path(), target, -1.5, None)
                 .expect("ffmpeg ok")
                 .expect("stats for a 5s tone");
             let lufs: f32 = stats.input_i.parse().expect("integrated loudness");
@@ -1458,6 +1458,8 @@ fn a_good_encode_passes_verification_in_every_format() {
                 trim_silence: true,
                 high_pass_hz: Some(60.0),
                 low_pass_hz: Some(18_000.0),
+                added_silence: Some(AddedSilence::Ms125),
+                limiter_dbtp: Some(-1.0),
                 output_format: format,
                 bitrate_kbps: format.default_bitrate(),
                 ..base_opts()
@@ -1465,6 +1467,263 @@ fn a_good_encode_passes_verification_in_every_format() {
             let (line, flagged) = verified(&input, dir.path(), opts);
             println!("{format:?} automixer={automixer}: {line}");
             assert!(!flagged, "{format:?} automixer={automixer}: {line}");
+        }
+    }
+}
+
+/// Runs `take_with_pause` through `opts` and returns the output samples (48 kHz).
+fn processed_take(opts: &ProcessingOptions) -> Vec<f32> {
+    let dir = tempfile::tempdir().unwrap();
+    let input_base = dir.path().join("in");
+    let output_base = dir.path().join("out");
+    std::fs::create_dir_all(&input_base).unwrap();
+    let input = input_base.join("take.wav");
+    take_with_pause(&input);
+    process_single_file(&input, &input_base, &output_base, opts, &ffmpeg_path()).unwrap();
+    read_wav_samples_f32(&output_base.join("take.wav"))
+}
+
+/// Silence, then a quiet tone with a loud 4 ms burst every 300 ms, then silence:
+/// peaks far over the average level, which is what a limiter is for.
+fn write_peaky_wav(path: &Path, edge_secs: f32, secs: f32, sample_rate: u32) {
+    let sr = sample_rate as f32;
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut writer = hound::WavWriter::create(path, spec).unwrap();
+    for i in 0..((2.0 * edge_secs + secs) * sr) as usize {
+        let t = i as f32 / sr - edge_secs;
+        let level = match t {
+            t if t < 0.0 || t >= secs => 0.0,
+            t if t % 0.3 < 0.004 => 0.7,
+            _ => 0.07,
+        };
+        let phase = 2.0 * std::f32::consts::PI * t;
+        let s = level * 0.5 * ((330.0 * phase).sin() + (5100.0 * phase).sin());
+        writer.write_sample(s).unwrap();
+    }
+    writer.finalize().unwrap();
+}
+
+/// Processes a peaky take and returns the file's samples, rate, integrated
+/// loudness (measured with padding, for the short ones) and true peak.
+fn processed_peaky(
+    opts: &ProcessingOptions,
+    edge_secs: f32,
+    secs: f32,
+) -> (Vec<f32>, u32, f32, f32) {
+    let dir = tempfile::tempdir().unwrap();
+    let input_base = dir.path().join("in");
+    let output_base = dir.path().join("out");
+    std::fs::create_dir_all(&input_base).unwrap();
+    let input = input_base.join("take.wav");
+    write_peaky_wav(&input, edge_secs, secs, 44100);
+    process_single_file(&input, &input_base, &output_base, opts, &ffmpeg_path()).unwrap();
+    let out = output_base.join("take.wav");
+    let stats = vocan::ffmpeg::get_file_stats_padded(&out, &ffmpeg_path(), -16.0, -1.5, 10.0, None)
+        .unwrap()
+        .unwrap();
+    let rate = hound::WavReader::open(&out).unwrap().spec().sample_rate;
+    (
+        read_wav_samples_f32(&out),
+        rate,
+        stats.input_i.parse().unwrap(),
+        stats.input_tp.parse().unwrap(),
+    )
+}
+
+#[test]
+#[ignore]
+fn the_limiter_holds_its_ceiling_with_and_without_everything_else() {
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    for automixer in [false, true] {
+        for target_lufs in [None, Some(-10.0)] {
+            for secs in [2.0, 5.0] {
+                let mut opts = ProcessingOptions {
+                    automixer,
+                    target_lufs,
+                    output_format: OutputFormat::Pcm24Wav,
+                    ..Default::default()
+                };
+                let plain = processed_peaky(&opts, 0.0, secs);
+                for ceiling in [-3.0, -0.4] {
+                    // Without a target nothing brings the peaks up to -0.4.
+                    let reached = target_lufs.is_some() || plain.3 > ceiling;
+                    opts.limiter_dbtp = Some(ceiling);
+                    let (samples, rate, _, peak) = processed_peaky(&opts, 0.0, secs);
+                    let what = format!(
+                        "automixer {automixer}, {target_lufs:?}, {secs} s, ceiling {ceiling}: \
+                         {peak} dBTP, {} without",
+                        plain.3
+                    );
+                    assert!(peak <= ceiling + 0.2, "over: {what}");
+                    assert!(!reached || peak > ceiling - 0.5, "too low: {what}");
+                    assert_eq!(rate, 44100, "{what}");
+                    assert!(samples.len().abs_diff(plain.0.len()) <= 1, "{what}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn the_limiter_leaves_a_take_under_its_ceiling_alone() {
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    let mut opts = ProcessingOptions {
+        output_format: OutputFormat::Pcm24Wav,
+        ..Default::default()
+    };
+    let plain = processed_take(&opts);
+    opts.limiter_dbtp = Some(-3.0);
+    let limited = processed_take(&opts);
+    assert_eq!(limited.len(), plain.len());
+    // The tones of this take are cut off abruptly, and the conversion to 192 kHz
+    // and back rounds those corners. Everywhere else it has to be the same audio;
+    // that also pins the delay compensation, since a shift of one sample would be
+    // an error of 0.03.
+    let near_a_corner = |i: usize| {
+        [1.0f32, 1.5, 2.0, 2.5]
+            .iter()
+            .any(|t| (i as f32 / 48000.0 - t).abs() < 0.002)
+    };
+    let (at, worst) = limited
+        .iter()
+        .zip(&plain)
+        .map(|(a, b)| (a - b).abs())
+        .enumerate()
+        .filter(|(i, _)| !near_a_corner(*i))
+        .fold((0, 0.0f32), |m, x| if x.1 > m.1 { x } else { m });
+    println!("largest change {worst} at sample {at}");
+    assert!(worst < 1e-3, "changed by {worst} at sample {at}");
+}
+
+#[test]
+#[ignore]
+fn with_the_limiter_a_short_take_gets_its_full_gain() {
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    // The second take is only short once it is trimmed.
+    for (edge_secs, trim_silence) in [(0.0, false), (1.0, true)] {
+        let mut opts = ProcessingOptions {
+            target_lufs: Some(-16.0),
+            trim_silence,
+            output_format: OutputFormat::Pcm24Wav,
+            ..Default::default()
+        };
+        let without = processed_peaky(&opts, edge_secs, 2.0).2;
+        opts.limiter_dbtp = Some(-1.5);
+        let with = processed_peaky(&opts, edge_secs, 2.0).2;
+        println!("trim {trim_silence}: {without} LUFS without the limiter, {with} with");
+        assert!(
+            with > without + 1.0,
+            "trim {trim_silence}: {without} -> {with}"
+        );
+        assert!(
+            with < -15.0,
+            "trim {trim_silence}: {with} overshoots the target"
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn added_silence_wraps_the_finished_take_and_changes_nothing_in_it() {
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    for automixer in [false, true] {
+        for trim_silence in [false, true] {
+            for target_lufs in [None, Some(-16.0)] {
+                let opts = ProcessingOptions {
+                    automixer,
+                    trim_silence,
+                    target_lufs,
+                    output_format: OutputFormat::Pcm24Wav,
+                    ..Default::default()
+                };
+                let plain = processed_take(&opts);
+                for &silence in AddedSilence::all() {
+                    let what = format!(
+                        "automixer {automixer}, trim {trim_silence}, {target_lufs:?}, {silence:?}"
+                    );
+                    let added = processed_take(&ProcessingOptions {
+                        added_silence: Some(silence),
+                        ..opts.clone()
+                    });
+                    let n = silence.ms() as usize * 48;
+                    // One sample of slack: `loudnorm` runs at 192 kHz, and the
+                    // conversion back rounds the length.
+                    let extra = added.len() - plain.len();
+                    assert!(extra.abs_diff(2 * n) <= 1, "{what}: {extra} samples added");
+
+                    // The resampler rings for about a millisecond around an
+                    // edge, so the silence is checked clear of it.
+                    let quiet = |s: &[f32]| s.iter().all(|x| x.abs() < 1e-4);
+                    assert!(quiet(&added[..n - 48]), "{what}: lead-in not silent");
+                    assert!(
+                        quiet(&added[added.len() - n + 48..]),
+                        "{what}: tail not silent"
+                    );
+                    let take = &added[n + 48..n + plain.len() - 48];
+                    let worst = take
+                        .iter()
+                        .zip(&plain[48..])
+                        .fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+                    assert!(worst < 1e-3, "{what}: the take changed by {worst}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore]
+fn added_silence_does_not_hide_a_take_trimmed_down_to_nothing() {
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    // The silence is produced even when no audio reaches it, so without a check
+    // this would be published as a valid file holding only silence.
+    let dir = tempfile::tempdir().unwrap();
+    let input_base = dir.path().join("in");
+    std::fs::create_dir_all(&input_base).unwrap();
+    let input = input_base.join("quiet.wav");
+    write_sine_wav(&input, 2.0, 48000, 440.0, 0.01);
+    for &format in OutputFormat::all() {
+        if !ffmpeg_has_encoder(format.ffmpeg_codec()) {
+            eprintln!("SKIP {format:?}: no encoder");
+            continue;
+        }
+        for target_lufs in [None, Some(-16.0)] {
+            let output_base = dir.path().join("out");
+            let opts = ProcessingOptions {
+                target_lufs,
+                trim_silence: true,
+                trim_silence_threshold: SilenceThreshold::Max,
+                added_silence: Some(AddedSilence::Ms150),
+                output_format: format,
+                bitrate_kbps: format.default_bitrate(),
+                ..Default::default()
+            };
+            let err = process_single_file(&input, &input_base, &output_base, &opts, &ffmpeg_path())
+                .expect_err("nothing was left of the take");
+            assert!(
+                err.to_string().contains("Trim silence threshold"),
+                "{format:?}: {err}"
+            );
+            assert!(!output_base
+                .join("quiet")
+                .with_extension(format.extension())
+                .exists());
         }
     }
 }
@@ -1626,4 +1885,183 @@ fn a_forced_sample_rate_reaches_every_format() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// OGG timestamps
+// ---------------------------------------------------------------------------
+
+/// Runs `input` through `opts` and returns the OGG file with the log. The
+/// checker inside the pipeline repairs what it can, so "correct" here means that
+/// it also had nothing to say.
+fn ogg_and_log(input: &Path, out: &Path, mut opts: ProcessingOptions) -> (Vec<u8>, Vec<String>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    opts.log = Some(tx);
+    process_single_file(input, input.parent().unwrap(), out, &opts, &ffmpeg_path())
+        .unwrap_or_else(|e| panic!("{}: {e}", input.display()));
+    let file = out
+        .join(input.file_name().unwrap())
+        .with_extension(opts.output_extension());
+    let log = rx
+        .try_iter()
+        .filter_map(|m| match m {
+            vocan::types::AppMsg::Log(line) if line.contains("timestamps") => Some(line),
+            _ => None,
+        })
+        .collect();
+    (std::fs::read(file).unwrap(), log)
+}
+
+/// The encoder must write correct timestamps by itself, whatever is in the
+/// filter chain. Dynamic `loudnorm` used to leave a gap in them.
+#[test]
+#[ignore]
+fn ogg_timestamps_match_the_audio_with_every_stage() {
+    use vocan::ogg::{check, Timestamps};
+    use vocan::types::OutputSampleRate;
+
+    if skip_if_no_ffmpeg() || !ffmpeg_has_encoder("libvorbis") {
+        eprintln!("SKIP: no libvorbis");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    // Lengths that do not fill the last 100 ms frame of `loudnorm`, one of them
+    // short enough for a single page of audio.
+    let takes = [(0.21, 48_000), (0.4, 44_100), (2.3, 22_050)].map(|(edge, rate)| {
+        let input = dir.path().join(format!("{rate}.wav"));
+        write_take_with_pause_wav(&input, edge, edge, 0.3, 1.613, rate, 440.0, 0.4);
+        input
+    });
+    let run = |input: &Path| {
+        for bits in 0..32u32 {
+            let on = |bit: u32| bits >> bit & 1 == 1;
+            let opts = ProcessingOptions {
+                automixer: on(0),
+                target_lufs: on(1).then_some(-16.0),
+                limiter_dbtp: on(2).then_some(-1.0),
+                trim_silence: on(3),
+                added_silence: on(4).then_some(AddedSilence::Ms125),
+                output_format: OutputFormat::Ogg,
+                output_sample_rate: if on(0) == on(3) {
+                    OutputSampleRate::Hz44100
+                } else {
+                    OutputSampleRate::Source
+                },
+                ..Default::default()
+            };
+            let case = format!("{} options {bits:05b}", input.display());
+            let (file, log) = ogg_and_log(input, &out, opts);
+            assert_eq!(check(&file).unwrap(), Timestamps::Correct, "{case}");
+            assert!(log.is_empty(), "{case}: {log:?}");
+        }
+    };
+    std::thread::scope(|s| {
+        for input in &takes {
+            s.spawn(|| run(input));
+        }
+    });
+}
+
+/// A source with faulty timestamps, the way they click in Gothic and Audacity,
+/// must not hand them on to the new file.
+#[test]
+#[ignore]
+fn faulty_timestamps_of_an_ogg_source_are_not_passed_on() {
+    use vocan::ogg::{check, Timestamps};
+
+    if skip_if_no_ffmpeg() || !ffmpeg_has_encoder("libvorbis") {
+        eprintln!("SKIP: no libvorbis");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let clean = dir.path().join("clean.wav");
+    write_sine_wav(&clean, 5.0, 44_100, 440.0, 0.3);
+    let source = dir.path().join("faulty.ogg");
+    let made = vocan::ffmpeg::ffmpeg_cmd(&ffmpeg_path())
+        .args(["-y", "-v", "error", "-i"])
+        .arg(&clean)
+        .args(["-af", "asetpts=N-1112", "-c:a", "libvorbis"])
+        .args(["-avoid_negative_ts", "disabled"])
+        .arg(&source)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let Timestamps::Repaired { off_by, .. } = check(&std::fs::read(&source).unwrap()).unwrap()
+    else {
+        panic!("the source should be faulty");
+    };
+    assert_eq!(off_by, 1112);
+
+    let opts = ProcessingOptions {
+        output_format: OutputFormat::Ogg,
+        ..Default::default()
+    };
+    let (file, log) = ogg_and_log(&source, &dir.path().join("out"), opts);
+    assert_eq!(check(&file).unwrap(), Timestamps::Correct);
+    assert!(log.is_empty(), "{log:?}");
+}
+
+/// OGG under a `.WAV` name is the same file as the `.ogg`, and the output check
+/// can read it.
+#[test]
+#[ignore]
+fn ogg_as_wav_is_the_same_file_under_another_name() {
+    if skip_if_no_ffmpeg() || !ffmpeg_has_encoder("libvorbis") {
+        eprintln!("SKIP: no libvorbis");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("take.wav");
+    write_sine_wav(&input, 3.0, 48_000, 440.0, 0.3);
+    let opts = |ogg_as_wav| ProcessingOptions {
+        ogg_as_wav,
+        output_format: OutputFormat::Ogg,
+        // Without this FFmpeg gives every file a random serial number.
+        strip_metadata: true,
+        ..base_opts()
+    };
+    let (ogg, _) = ogg_and_log(&input, &dir.path().join("a"), opts(false));
+    let (wav, _) = ogg_and_log(&input, &dir.path().join("b"), opts(true));
+    assert!(dir.path().join("a/take.ogg").is_file());
+    assert!(dir.path().join("b/take.WAV").is_file());
+    assert!(wav.starts_with(b"OggS"));
+    assert!(ogg == wav, "{} B against {} B", ogg.len(), wav.len());
+
+    let (line, flagged) = verified(&input, dir.path(), opts(true));
+    assert!(!flagged, "{line}");
+}
+
+/// A cut by time behind dynamic `loudnorm` (what the Silero VAD trim does) used
+/// to end up to 100 ms early, because of the gap `loudnorm` leaves.
+#[test]
+#[ignore]
+fn a_cut_behind_the_normalization_lands_where_it_was_asked_for() {
+    use vocan::ffmpeg::{get_file_stats, loudnorm_pass2_filter};
+
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("take.wav");
+    write_sine_wav(&input, 4.325, 48_000, 440.0, 0.1);
+    let stats = get_file_stats(&input, &ffmpeg_path(), -16.0, -1.5, None)
+        .unwrap()
+        .unwrap();
+    let filter = format!(
+        "{},atrim=start=0.2:end=4.1",
+        loudnorm_pass2_filter(-16.0, &stats, None).replace("linear=true", "linear=false")
+    );
+    let out = dir.path().join("cut.wav");
+    let run = vocan::ffmpeg::ffmpeg_cmd(&ffmpeg_path())
+        .args(["-y", "-i"])
+        .arg(&input)
+        .args(["-af", &filter, "-ar", "48000"])
+        .arg(&out)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("\"dynamic\""), "{stderr}");
+    let secs = common::wav_secs(&out);
+    assert!((secs - 3.9).abs() < 0.002, "{secs} s instead of 3.9 s");
 }

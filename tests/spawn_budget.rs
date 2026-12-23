@@ -22,7 +22,7 @@ mod common;
 use common::{ffmpeg_path, skip_if_no_ffmpeg, write_sine_wav};
 use vocan::ffmpeg::{reset_spawn_count, spawn_count};
 use vocan::processing::process_single_file;
-use vocan::types::{OutputFormat, ProcessingOptions};
+use vocan::types::{AddedSilence, OutputFormat, OutputSampleRate, ProcessingOptions};
 
 /// Runs one file through the pipeline and returns how many ffmpeg processes it
 /// took.
@@ -303,6 +303,55 @@ fn the_high_and_low_pass_cost_no_process() {
             target_lufs,
             high_pass_hz: Some(60.0),
             low_pass_hz: Some(16_000.0),
+            ..Default::default()
+        };
+        assert_eq!(spawns_for(opts, 5.0), expected, "automixer {automixer}");
+    }
+}
+
+#[test]
+#[ignore]
+fn the_limiter_costs_a_probe_only_when_nothing_else_needed_one() {
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    for (automixer, target_lufs, output_sample_rate, expected) in [
+        (false, Some(-16.0), OutputSampleRate::Source, 3),
+        (true, Some(-16.0), OutputSampleRate::Source, 4),
+        // It has to know the source rate to give the file back at that rate.
+        (false, None, OutputSampleRate::Source, 1 + 1),
+        (false, None, OutputSampleRate::Hz48000, 1),
+    ] {
+        let opts = ProcessingOptions {
+            automixer,
+            target_lufs,
+            output_sample_rate,
+            limiter_dbtp: Some(-1.0),
+            ..Default::default()
+        };
+        assert_eq!(
+            spawns_for(opts, 5.0),
+            expected,
+            "automixer {automixer}, {target_lufs:?}, {output_sample_rate:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn added_silence_costs_no_process() {
+    if skip_if_no_ffmpeg() {
+        return;
+    }
+    for (automixer, target_lufs, expected) in [
+        (false, Some(-16.0), 3),
+        (false, None, 1),
+        (true, Some(-16.0), 4),
+    ] {
+        let opts = ProcessingOptions {
+            automixer,
+            target_lufs,
+            added_silence: Some(AddedSilence::Ms150),
             ..Default::default()
         };
         assert_eq!(spawns_for(opts, 5.0), expected, "automixer {automixer}");

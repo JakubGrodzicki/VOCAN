@@ -55,15 +55,25 @@ tests skip on a normal install.
   when the preset is high enough), the `Keep` preset leaves the advertised
   amount of silence and never invents any, a take with no dead air passes
   through unchanged, and a fully silent file is reported as an error instead
-  of being written empty. The high and low pass are measured with tones at and
+  of being written empty. Added silence has the chosen length at both ends,
+  leaves the take itself unchanged, and does not hide a take that was trimmed
+  down to nothing. The limiter holds its ceiling in both pipelines, with and
+  without normalization, leaves a take under the ceiling alone, and lets a short
+  take reach its loudness target. The high and low pass are measured with tones at and
   around their cutoffs, and the output verification has to pass a good encode
-  in every format and catch a cut, a swapped and an unreadable file.
+  in every format and catch a cut, a swapped and an unreadable file. OGG
+  timestamps must match the audio with every combination of Automixer,
+  normalization, limiter, trim and added silence, and with a faulty OGG file as
+  the source; OGG saved as `.WAV` must be byte-identical to the `.ogg`; and a cut
+  behind the normalization must not end early.
 - `tests/spawn_budget.rs`: pins how many ffmpeg processes VOCAN launches per
   file (plain conversion 3, Automixer 4, no normalization drops the
   measurement pass only). Includes the trimming entries: the threshold trim
   costs no extra process in either pipeline, and trimming without
-  normalization still costs exactly one process. The high and low pass cost
-  none, the output verification exactly one. Silero VAD mode adds one
+  normalization still costs exactly one process. The high and low pass and
+  the added silence cost none, the output verification exactly one. The limiter costs one
+  only when it has to look up the source rate itself (no normalization, no
+  Automixer, no forced rate). Silero VAD mode adds one
   process per file for the detection decode (see the README, "Silero VAD
   speech detection").
 - `tests/vad_integration.rs`: Silero VAD against the real model and real
@@ -114,6 +124,9 @@ here. Before a release, or after any GUI-adjacent change, run through:
    list is 16-256 kbps, and switching from MP3 at 320 lands on a valid value.
    Confirm the Sample rate field is there for every format except Opus, and that
    a forced rate shows next to the format in the "Files" row of the rail.
+   For OGG, tick **Save as .WAV (Gothic)**: the row must say "as .WAV", the
+   output files must end in `.WAV`, and a line must play in Gothic without a
+   click about one second in.
 7. Click "START PROCESSING" on a small folder; watch the progress bar and
    log pane (colors: red for `[ERROR]` lines).
 8. Click "Stop" mid-run; confirm it actually stops and the UI returns to an
@@ -141,5 +154,9 @@ here. Before a release, or after any GUI-adjacent change, run through:
       folder removed: the checkbox must be enabled again.
 11. High pass and Low pass (Files section): tick each; the slider must appear
     and accept typed values. Confirm nothing overlaps in a narrow window.
-12. Tick **Verify output** and process a small folder: one "verified" line per
+12. Add silence (Files section): with **Trim silence** off, tick it, pick each
+    length and check both ends of an output in an editor. Repeat with Silero VAD.
+13. Limiter (Loudness section): it sits below the normalization settings and
+    must be usable while the section's switch is off. Drag the slider and type a value such as -0.7; it must stay in -3.0 to 0.0.
+14. Tick **Verify output** and process a small folder: one "verified" line per
     file and one summary line at the end. `[WARNING]` lines are amber.
